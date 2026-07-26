@@ -1,19 +1,22 @@
-"""Composition root:应用启动时统一装配所有 adapter 与重资源。
-
-业务模块不在 import 时创建全局 adapter;lifespan 调用 build_container
-完成装配,并经 wire_legacy_modules 注入到迁移期的旧模块(兼容 facade 阶段,
-随 04-07 号 ticket 逐批消失)。
+"""Composition root:应用启动时统一装配所有 adapter、服务与重资源。
 
 build_container 的 overrides 参数允许测试按 port 注入 fake 实现。
 """
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from src.core.chat import ChatService
 from src.core.config import Settings, get_settings
+from src.core.identity import IdentityService
+from src.core.knowledge_base import KnowledgeBaseService
 from src.core.rag.engine import RagEngine
 from src.core.rag.expansion import QueryExpander
 from src.core.rag.merge import AutoMerger
 from src.core.rag.retriever import HybridRetriever
+from src.etl.loader import DocumentLoader
+from src.etl.pipeline import IngestionPipeline
+from src.infrastructure.conversation_store import ConversationStore
 from src.infrastructure.embedding import EmbeddingService
 from src.infrastructure.llm import (
     build_chat_model,
@@ -22,8 +25,13 @@ from src.infrastructure.llm import (
     build_router_model,
 )
 from src.infrastructure.milvus import MilvusManager
+from src.infrastructure.parent_chunk_store import ParentChunkStore
 from src.infrastructure.redis_cache import RedisCache
 from src.infrastructure.rerank import HttpReranker
+from src.infrastructure.user_repository import UserRepository
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_UPLOAD_DIR = REPO_ROOT / "data" / "documents"
 
 
 @dataclass
@@ -38,16 +46,15 @@ class Container:
     loader: Any
     chat_model: Any
     rag_engine: Any
+    identity_service: Any
+    conversation_store: Any
+    chat_service: Any
+    knowledge_service: Any
 
 
 def build_container(settings: Settings | None = None, overrides: dict | None = None) -> Container:
     settings = settings or get_settings()
     o = overrides or {}
-
-    from parent_chunk_store import ParentChunkStore
-
-    from src.etl.loader import DocumentLoader
-    from src.etl.pipeline import IngestionPipeline
 
     cache = o.get("cache") or RedisCache(settings)
     embedding_service = o.get("embedding_service") or EmbeddingService(
@@ -77,6 +84,19 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         router_factory=lambda: build_router_model(settings),
     )
 
+    identity_service = o.get("identity_service") or IdentityService(UserRepository())
+    conversation_store = o.get("conversation_store") or ConversationStore(cache=cache)
+    chat_service = o.get("chat_service") or ChatService(
+        chat_model=chat_model, rag_engine=rag_engine, conversations=conversation_store
+    )
+    knowledge_service = o.get("knowledge_service") or KnowledgeBaseService(
+        vector_store=milvus_manager,
+        parent_store=parent_chunk_store,
+        embedder=embedding_service,
+        pipeline=ingestion_pipeline,
+        upload_dir=DEFAULT_UPLOAD_DIR,
+    )
+
     return Container(
         settings=settings,
         cache=cache,
@@ -88,22 +108,8 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         loader=loader,
         chat_model=chat_model,
         rag_engine=rag_engine,
+        identity_service=identity_service,
+        conversation_store=conversation_store,
+        chat_service=chat_service,
+        knowledge_service=knowledge_service,
     )
-
-
-def wire_legacy_modules(container: Container) -> None:
-    """迁移期:把装配好的实例注入旧模块的模块级引用。"""
-    import agent
-    import api
-    import cache as cache_module
-
-    api.parent_chunk_store = container.parent_chunk_store
-    api.milvus_manager = container.milvus_manager
-    api.embedding_service = container.embedding_service
-    api.ingestion_pipeline = container.ingestion_pipeline
-
-    agent.model = container.chat_model
-    agent.cache = container.cache
-    agent.rag_engine = container.rag_engine
-
-    cache_module.cache = container.cache

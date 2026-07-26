@@ -1,6 +1,6 @@
 """知识库工具调用预算:随执行上下文隔离,不再是进程级计数。"""
-import tools as tools_module
-from execution_context import ChatExecution
+import src.core.agent_tools as tools_module
+from src.core.execution_context import ChatExecution
 
 
 class StubRagEngine:

@@ -11,6 +11,16 @@ from typing import Optional
 
 
 @dataclass(frozen=True)
+class UserRecord:
+    """用户领域记录(与 ORM 解耦)。"""
+
+    id: int
+    username: str
+    password_hash: str
+    role: str
+
+
+@dataclass(frozen=True)
 class ChunkRef:
     """三级分块的层级标识。"""
 

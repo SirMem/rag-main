@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
-# 迁移期:src(新结构)与 backend(旧实现)并存,保证两种入口都能解析
+# 兼容入口:保证以 python backend/app.py 启动时可解析 src 包
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
@@ -17,19 +17,19 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv()
 
-import api as api_module  # noqa: E402
-from database import init_db  # noqa: E402
 from src import composition  # noqa: E402
+from src.api.errors import register_exception_handlers  # noqa: E402
+from src.api.router import router  # noqa: E402
 from src.core.config import get_settings  # noqa: E402
+from src.infrastructure.database import init_db  # noqa: E402
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Composition root:启动时统一装配配置、数据库与所有 adapter。"""
+    """Composition root:启动时统一装配配置、数据库与所有 adapter/服务。"""
     settings = get_settings()
     container = composition.build_container(settings)
     app.state.container = container
-    composition.wire_legacy_modules(container)
     init_db()
     yield
 
@@ -56,7 +56,8 @@ def create_app() -> FastAPI:
             response.headers["Expires"] = "0"
         return response
 
-    app.include_router(api_module.router)
+    register_exception_handlers(app)
+    app.include_router(router)
 
     # serve frontend static files at root
     if FRONTEND_DIR.exists():

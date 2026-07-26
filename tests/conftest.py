@@ -96,9 +96,8 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from langchain_core.messages import AIMessage, AIMessageChunk  # noqa: E402
 
-import agent as agent_module  # noqa: E402
-import api as api_module  # noqa: E402
-from database import Base, get_engine  # noqa: E402
+import src.core.chat as chat_module  # noqa: E402
+from src.infrastructure.database import Base, get_engine  # noqa: E402
 
 SAMPLE_TRACE = {
     "tool_used": True,
@@ -121,6 +120,14 @@ SAMPLE_TRACE = {
 STREAM_PIECES = ["你好", "，这是", "流式回答"]
 
 
+class _UpstreamStatusError(Exception):
+    """模拟上游 SDK 异常:携带类型化 status_code(如 openai.APIStatusError)。"""
+
+    def __init__(self, message, status_code):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class FakeAgent:
     """在 Agent 边界替身:内容确定,经请求级 ChatExecution 触发步骤/trace/错误路径。
 
@@ -139,7 +146,7 @@ class FakeAgent:
     def invoke(self, payload, config=None):
         user_text = payload["messages"][-1].content
         if user_text.startswith("err429:"):
-            raise Exception("Error code: 429 - Rate limit exceeded")
+            raise _UpstreamStatusError("Error code: 429 - Rate limit exceeded", 429)
         if "kb:" in user_text:
             self.ctx.rag_context = {"rag_trace": {**SAMPLE_TRACE, "query": user_text}}
             return {"messages": payload["messages"] + [AIMessage(content="基于知识库的回答")]}
@@ -183,9 +190,11 @@ def clean_state(client, monkeypatch, tmp_path):
     embedding_service._total_docs = 0
     embedding_service._sum_token_len = 0
     embedding_service._avg_doc_len = 1.0
-    # Agent 替身(在 build_agent 边界,保留请求级 ctx 语义) + 上传目录隔离
-    monkeypatch.setattr(agent_module, "build_agent", lambda ctx: FakeAgent(ctx))
-    monkeypatch.setattr(api_module, "UPLOAD_DIR", tmp_path / "documents")
+    # Agent 替身(在 ChatService._build_agent 边界,保留请求级 ctx 语义) + 上传目录隔离
+    monkeypatch.setattr(chat_module.ChatService, "_build_agent", lambda self, ctx: FakeAgent(ctx))
+    monkeypatch.setattr(
+        client.app.state.container.knowledge_service, "upload_dir", tmp_path / "documents"
+    )
     yield
 
 

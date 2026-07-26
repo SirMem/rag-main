@@ -6,7 +6,7 @@ Auto-merging、trace 各阶段字段完整性、步骤事件经 ctx 推送。
 import pytest
 
 from conftest import _fake_dense_vector
-from execution_context import ChatExecution
+from src.core.execution_context import ChatExecution
 from fakes import FakeMilvusManager, FakeParentChunkStore
 from src.core.rag.engine import RagEngine
 from src.core.rag.expansion import QueryExpander

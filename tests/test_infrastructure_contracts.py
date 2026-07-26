@@ -18,7 +18,7 @@ def test_fakes_satisfy_ports():
     assert isinstance(FakeCache(), CachePort)
     assert isinstance(HttpReranker(Settings()), RerankerPort)
 
-    from parent_chunk_store import ParentChunkStore
+    from src.infrastructure.parent_chunk_store import ParentChunkStore
 
     assert isinstance(ParentChunkStore(cache=FakeCache()), ParentChunkStorePort)
 

@@ -3,7 +3,7 @@ import io
 
 import pytest
 
-import document_loader
+import src.etl.loader as document_loader
 from conftest import make_fake_chunks
 
 
