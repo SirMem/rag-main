@@ -196,10 +196,16 @@ class _StatusError(Exception):
 
 
 class _StubConversations:
-    def load(self, user_id, session_id):
+    def load_context(self, user_id, session_id):
         return []
 
-    def save(self, *args, **kwargs):
+    def get_context_records(self, user_id, session_id):
+        return "", []
+
+    def append_turn(self, *args, **kwargs):
+        pass
+
+    def set_summary(self, *args, **kwargs):
         pass
 
 

@@ -7,7 +7,7 @@ import json
 
 import anyio.to_thread
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessageChunk, HumanMessage
 
 from src.core.execution_context import ChatExecution, QueueEventSink
 from src.core.agent_tools import make_tools
@@ -54,9 +54,9 @@ class ChatService:
             system_prompt=SYSTEM_PROMPT,
         )
 
-    def _summarize_old_messages(self, messages: list) -> str:
+    def _summarize_records(self, records: list[dict]) -> str:
         old_conversation = "\n".join(
-            f"{'用户' if msg.type == 'human' else 'AI'}: {msg.content}" for msg in messages
+            f"{'用户' if r['type'] == 'human' else 'AI'}: {r['content']}" for r in records
         )
         summary_prompt = f"""请总结以下对话的关键信息：
 
@@ -64,20 +64,24 @@ class ChatService:
 总结（包含用户信息、重要事实、待办事项）："""
         return self._model.invoke(summary_prompt).content
 
-    def _compact_history(self, messages: list) -> list:
-        if len(messages) > SUMMARY_TRIGGER:
-            summary = self._summarize_old_messages(messages[:SUMMARY_KEEP_FROM])
-            return [SystemMessage(content=f"之前的对话摘要：\n{summary}")] + messages[SUMMARY_KEEP_FROM:]
-        return messages
+    def _maybe_compact(self, user_id: str, session_id: str) -> None:
+        """摘要压缩:超过阈值时总结较早消息,检查点记录在会话上;消息本身不改写。"""
+        summary, records = self._conversations.get_context_records(user_id, session_id)
+        if len(records) <= SUMMARY_TRIGGER:
+            return
+        head = records[:SUMMARY_KEEP_FROM]
+        merged_summary = self._summarize_records(head)
+        if summary:
+            merged_summary = f"{summary}\n{merged_summary}"
+        self._conversations.set_summary(user_id, session_id, merged_summary, upto_seq=head[-1]["seq"])
 
     def chat(self, user_text: str, user_id: str, session_id: str) -> dict:
         """非流式问答(同步;由 api 层移入线程池执行)。"""
-        messages = self._conversations.load(user_id, session_id)
+        messages = self._conversations.load_context(user_id, session_id)
 
         ctx = ChatExecution(user_id=user_id, session_id=session_id)
         agent = self._build_agent(ctx)
 
-        messages = self._compact_history(messages)
         messages.append(HumanMessage(content=user_text))
         try:
             result = agent.invoke({"messages": messages}, config={"recursion_limit": 8})
@@ -98,18 +102,17 @@ class ChatService:
         else:
             response_content = str(result)
 
-        messages.append(AIMessage(content=response_content))
-
         rag_trace = (ctx.rag_context or {}).get("rag_trace")
-        extra_message_data = [None] * (len(messages) - 1) + [{"rag_trace": rag_trace}]
-        self._conversations.save(user_id, session_id, messages, extra_message_data=extra_message_data)
+        # 追加写入:每轮只插入本轮的 human/ai 两条消息
+        self._conversations.append_turn(user_id, session_id, user_text, response_content, rag_trace)
+        self._maybe_compact(user_id, session_id)
 
         return {"response": response_content, "rag_trace": rag_trace}
 
     async def chat_stream(self, user_text: str, user_id: str, session_id: str):
         """流式问答:统一输出队列 + 后台任务;RAG 步骤经请求级 QueueEventSink
         在工具执行期间实时推送,与其他并发请求完全隔离。"""
-        messages = await anyio.to_thread.run_sync(self._conversations.load, user_id, session_id)
+        messages = await anyio.to_thread.run_sync(self._conversations.load_context, user_id, session_id)
 
         output_queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
@@ -120,10 +123,6 @@ class ChatService:
             event_sink=QueueEventSink(output_queue, loop),
         )
         agent = self._build_agent(ctx)
-
-        if len(messages) > SUMMARY_TRIGGER:
-            summary = await anyio.to_thread.run_sync(self._summarize_old_messages, messages[:SUMMARY_KEEP_FROM])
-            messages = [SystemMessage(content=f"之前的对话摘要：\n{summary}")] + messages[SUMMARY_KEEP_FROM:]
 
         messages.append(HumanMessage(content=user_text))
 
@@ -188,8 +187,8 @@ class ChatService:
 
         yield "data: [DONE]\n\n"
 
-        messages.append(AIMessage(content=full_response))
-        extra_message_data = [None] * (len(messages) - 1) + [{"rag_trace": rag_trace}]
+        # 追加写入 + 按需压缩(阻塞调用移入线程池)
         await anyio.to_thread.run_sync(
-            lambda: self._conversations.save(user_id, session_id, messages, extra_message_data=extra_message_data)
+            lambda: self._conversations.append_turn(user_id, session_id, user_text, full_response, rag_trace)
         )
+        await anyio.to_thread.run_sync(self._maybe_compact, user_id, session_id)

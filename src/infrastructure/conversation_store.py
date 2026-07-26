@@ -36,71 +36,135 @@ class ConversationStore:
                 messages.append(SystemMessage(content=content))
         return messages
 
-    def save(self, user_id: str, session_id: str, messages: list, metadata: dict = None, extra_message_data: list = None):
-        """保存对话"""
+    def _get_or_create_session(self, db, user, session_id: str) -> ChatSession:
+        session = (
+            db.query(ChatSession)
+            .filter(ChatSession.user_id == user.id, ChatSession.session_id == session_id)
+            .first()
+        )
+        if not session:
+            session = ChatSession(user_id=user.id, session_id=session_id, metadata_json={})
+            db.add(session)
+            db.flush()
+        return session
+
+    def append_turn(
+        self,
+        user_id: str,
+        session_id: str,
+        human_text: str,
+        ai_text: str,
+        rag_trace: dict | None = None,
+    ) -> None:
+        """追加一轮对话(2 行插入):写入量与会话总长度无关。
+
+        序号在事务内基于当前最大 seq 分配;唯一约束 (session, seq) 拦截并发冲突,
+        冲突时重试重新取号,保证不丢消息、序号连续。
+        """
+        for attempt in range(3):
+            db = self._session_factory()
+            try:
+                user = db.query(User).filter(User.username == user_id).first()
+                if not user:
+                    return
+                session = self._get_or_create_session(db, user, session_id)
+
+                last_seq = (
+                    db.query(ChatMessage.seq)
+                    .filter(ChatMessage.session_ref_id == session.id)
+                    .order_by(ChatMessage.seq.desc())
+                    .limit(1)
+                    .scalar()
+                ) or 0
+
+                now = datetime.utcnow()
+                db.add(ChatMessage(
+                    session_ref_id=session.id, seq=last_seq + 1,
+                    message_type="human", content=human_text, timestamp=now, rag_trace=None,
+                ))
+                db.add(ChatMessage(
+                    session_ref_id=session.id, seq=last_seq + 2,
+                    message_type="ai", content=ai_text, timestamp=now, rag_trace=rag_trace,
+                ))
+                session.updated_at = now
+                db.commit()
+
+                self._cache.delete(self._messages_cache_key(user_id, session_id))
+                self._cache.delete(self._sessions_cache_key(user_id))
+                return
+            except Exception:
+                db.rollback()
+                if attempt == 2:
+                    raise
+            finally:
+                db.close()
+
+    def _summary_state(self, session: ChatSession) -> tuple[str, int]:
+        meta = session.metadata_json or {}
+        return meta.get("summary", ""), int(meta.get("summary_upto_seq", 0) or 0)
+
+    def get_context_records(self, user_id: str, session_id: str) -> tuple[str, list[dict]]:
+        """返回 (摘要文本, 摘要检查点之后的消息记录);供 LLM 上下文组装与压缩判断。"""
         db = self._session_factory()
         try:
             user = db.query(User).filter(User.username == user_id).first()
             if not user:
-                return
-
+                return "", []
             session = (
                 db.query(ChatSession)
                 .filter(ChatSession.user_id == user.id, ChatSession.session_id == session_id)
                 .first()
             )
             if not session:
-                session = ChatSession(user_id=user.id, session_id=session_id, metadata_json=metadata or {})
-                db.add(session)
-                db.flush()
-            else:
-                session.metadata_json = metadata or {}
+                return "", []
 
-            db.query(ChatMessage).filter(ChatMessage.session_ref_id == session.id).delete(synchronize_session=False)
-
-            serialized = []
-            now = datetime.utcnow()
-            for idx, msg in enumerate(messages):
-                rag_trace = None
-                if extra_message_data and idx < len(extra_message_data):
-                    extra = extra_message_data[idx] or {}
-                    rag_trace = extra.get("rag_trace")
-
-                db.add(
-                    ChatMessage(
-                        session_ref_id=session.id,
-                        message_type=msg.type,
-                        content=str(msg.content),
-                        timestamp=now,
-                        rag_trace=rag_trace,
-                    )
-                )
-                serialized.append(
-                    {
-                        "type": msg.type,
-                        "content": str(msg.content),
-                        "timestamp": now.isoformat(),
-                        "rag_trace": rag_trace,
-                    }
-                )
-
-            session.updated_at = now
-            db.commit()
-
-            self._cache.set_json(self._messages_cache_key(user_id, session_id), serialized)
-            self._cache.delete(self._sessions_cache_key(user_id))
+            summary, upto_seq = self._summary_state(session)
+            rows = (
+                db.query(ChatMessage)
+                .filter(ChatMessage.session_ref_id == session.id, ChatMessage.seq > upto_seq)
+                .order_by(ChatMessage.seq.asc())
+                .all()
+            )
+            records = [
+                {"type": row.message_type, "content": row.content, "seq": row.seq}
+                for row in rows
+            ]
+            return summary, records
         finally:
             db.close()
 
-    def load(self, user_id: str, session_id: str) -> list:
-        """加载对话(langchain 消息形态)"""
-        cached = self._cache.get_json(self._messages_cache_key(user_id, session_id))
-        if cached is not None:
-            return self._to_langchain_messages(cached)
+    def load_context(self, user_id: str, session_id: str) -> list:
+        """组装 LLM 上下文:摘要(如有)+ 检查点之后的消息(langchain 形态)。"""
+        summary, records = self.get_context_records(user_id, session_id)
+        messages = []
+        if summary:
+            messages.append(SystemMessage(content=f"之前的对话摘要：\n{summary}"))
+        messages.extend(self._to_langchain_messages(records))
+        return messages
 
-        records = self.get_session_messages(user_id, session_id)
-        self._cache.set_json(self._messages_cache_key(user_id, session_id), records)
-        return self._to_langchain_messages(records)
+    def set_summary(self, user_id: str, session_id: str, summary: str, upto_seq: int) -> None:
+        """摘要压缩位置记录在会话上;历史消息与溯源不受影响。"""
+        db = self._session_factory()
+        try:
+            user = db.query(User).filter(User.username == user_id).first()
+            if not user:
+                return
+            session = (
+                db.query(ChatSession)
+                .filter(ChatSession.user_id == user.id, ChatSession.session_id == session_id)
+                .first()
+            )
+            if not session:
+                return
+            session.metadata_json = {
+                **(session.metadata_json or {}),
+                "summary": summary,
+                "summary_upto_seq": int(upto_seq),
+            }
+            session.updated_at = datetime.utcnow()
+            db.commit()
+        finally:
+            db.close()
 
     def list_session_infos(self, user_id: str) -> list[dict]:
         cached = self._cache.get_json(self._sessions_cache_key(user_id))
@@ -155,7 +219,7 @@ class ConversationStore:
             rows = (
                 db.query(ChatMessage)
                 .filter(ChatMessage.session_ref_id == session.id)
-                .order_by(ChatMessage.id.asc())
+                .order_by(ChatMessage.seq.asc(), ChatMessage.id.asc())
                 .all()
             )
             result = [
