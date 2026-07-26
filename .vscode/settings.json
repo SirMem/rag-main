@@ -1,0 +1,13 @@
+{
+  "claudeCode.selectedModel": "minimax-m2.7",
+  "claudeCode.environmentVariables": [
+    {
+      "name": "ANTHROPIC_BASE_URL",
+      "value": "https://api.minimaxi.com/anthropic"
+    },
+    {
+      "name": "ANTHROPIC_API_KEY",
+      "value": "你的 MiniMax API Key"
+    }
+  ]
+}
