@@ -1,9 +1,12 @@
-"""父级分块文档存储（用于 Auto-merging Retriever）"""
+"""父级分块文档存储(用于 Auto-merging Retriever),按 (chunk_id, doc_version) 定位。"""
 from datetime import datetime
-from typing import List
+from typing import List, Optional, Tuple
+
+from sqlalchemy import and_, or_
 
 from src.infrastructure.database import SessionLocal
 from src.infrastructure.orm import ParentChunk
+
 
 class ParentChunkStore:
     """基于 PostgreSQL + Redis 的父级分块存储。"""
@@ -24,14 +27,15 @@ class ParentChunkStore:
             "root_chunk_id": item.root_chunk_id,
             "chunk_level": item.chunk_level,
             "chunk_idx": item.chunk_idx,
+            "doc_version": item.doc_version,
         }
 
     @staticmethod
-    def _cache_key(chunk_id: str) -> str:
-        return f"parent_chunk:{chunk_id}"
+    def _cache_key(chunk_id: str, doc_version: int) -> str:
+        return f"parent_chunk:{chunk_id}:v{doc_version}"
 
     def upsert_documents(self, docs: List[dict]) -> int:
-        """写入/更新父级分块，返回写入条数。"""
+        """写入/更新父级分块(携带 doc_version),返回写入条数。"""
         if not docs:
             return 0
 
@@ -42,8 +46,13 @@ class ParentChunkStore:
                 chunk_id = (doc.get("chunk_id") or "").strip()
                 if not chunk_id:
                     continue
+                doc_version = int(doc.get("doc_version", 0) or 0)
 
-                record = db.query(ParentChunk).filter(ParentChunk.chunk_id == chunk_id).first()
+                record = (
+                    db.query(ParentChunk)
+                    .filter(ParentChunk.chunk_id == chunk_id, ParentChunk.doc_version == doc_version)
+                    .first()
+                )
                 payload = {
                     "text": doc.get("text", ""),
                     "filename": doc.get("filename", ""),
@@ -58,23 +67,22 @@ class ParentChunkStore:
                 }
                 cache_payload = {
                     "chunk_id": chunk_id,
-                    "text": payload["text"],
-                    "filename": payload["filename"],
-                    "file_type": payload["file_type"],
-                    "file_path": payload["file_path"],
-                    "page_number": payload["page_number"],
-                    "parent_chunk_id": payload["parent_chunk_id"],
-                    "root_chunk_id": payload["root_chunk_id"],
-                    "chunk_level": payload["chunk_level"],
-                    "chunk_idx": payload["chunk_idx"],
+                    "doc_version": doc_version,
+                    **{
+                        k: payload[k]
+                        for k in (
+                            "text", "filename", "file_type", "file_path", "page_number",
+                            "parent_chunk_id", "root_chunk_id", "chunk_level", "chunk_idx",
+                        )
+                    },
                 }
                 if record:
                     for key, value in payload.items():
                         setattr(record, key, value)
                 else:
-                    db.add(ParentChunk(chunk_id=chunk_id, **payload))
+                    db.add(ParentChunk(chunk_id=chunk_id, doc_version=doc_version, **payload))
 
-                self._cache.set_json(self._cache_key(chunk_id), cache_payload)
+                self._cache.set_json(self._cache_key(chunk_id, doc_version), cache_payload)
                 upserted += 1
 
             db.commit()
@@ -83,50 +91,73 @@ class ParentChunkStore:
 
         return upserted
 
-    def get_documents_by_ids(self, chunk_ids: List[str]) -> List[dict]:
-        if not chunk_ids:
+    def get_documents_by_refs(self, refs: List[Tuple[str, Optional[int]]]) -> List[dict]:
+        """按 (chunk_id, doc_version) 批量取父块;version 为 None 时退化为按 chunk_id 匹配(兼容旧数据)。"""
+        if not refs:
             return []
 
-        ordered_results = {}
-        missing_ids = []
-        for chunk_id in chunk_ids:
+        normalized: List[Tuple[str, Optional[int]]] = []
+        for chunk_id, version in refs:
             key = (chunk_id or "").strip()
-            if not key:
-                continue
-            cached = self._cache.get_json(self._cache_key(key))
-            if cached:
-                ordered_results[key] = cached
-            else:
-                missing_ids.append(key)
+            if key:
+                normalized.append((key, version))
 
-        if missing_ids:
+        results: dict = {}
+        missing: List[Tuple[str, Optional[int]]] = []
+        for chunk_id, version in normalized:
+            if version is not None:
+                cached = self._cache.get_json(self._cache_key(chunk_id, int(version)))
+                if cached:
+                    results[(chunk_id, version)] = cached
+                    continue
+            missing.append((chunk_id, version))
+
+        if missing:
             db = SessionLocal()
             try:
-                rows = db.query(ParentChunk).filter(ParentChunk.chunk_id.in_(missing_ids)).all()
+                clauses = []
+                for chunk_id, version in missing:
+                    if version is None:
+                        clauses.append(ParentChunk.chunk_id == chunk_id)
+                    else:
+                        clauses.append(
+                            and_(ParentChunk.chunk_id == chunk_id, ParentChunk.doc_version == int(version))
+                        )
+                rows = db.query(ParentChunk).filter(or_(*clauses)).all()
+                by_exact = {}
+                by_id = {}
                 for row in rows:
                     payload = self._to_dict(row)
-                    ordered_results[row.chunk_id] = payload
-                    self._cache.set_json(self._cache_key(row.chunk_id), payload)
+                    by_exact[(row.chunk_id, row.doc_version)] = payload
+                    by_id.setdefault(row.chunk_id, payload)
+                    self._cache.set_json(self._cache_key(row.chunk_id, row.doc_version), payload)
+                for chunk_id, version in missing:
+                    if version is not None and (chunk_id, int(version)) in by_exact:
+                        results[(chunk_id, version)] = by_exact[(chunk_id, int(version))]
+                    elif version is None and chunk_id in by_id:
+                        results[(chunk_id, version)] = by_id[chunk_id]
             finally:
                 db.close()
 
-        return [ordered_results[item] for item in chunk_ids if item in ordered_results]
+        return [results[ref] for ref in normalized if ref in results]
 
-    def delete_by_filename(self, filename: str) -> int:
-        """按文件名删除父级分块，返回删除条数。"""
+    def delete_by_filename(self, filename: str, doc_version: Optional[int] = None) -> int:
+        """删除父级分块(可限定版本),返回删除条数。"""
         if not filename:
             return 0
 
         db = SessionLocal()
         try:
-            rows = db.query(ParentChunk).filter(ParentChunk.filename == filename).all()
-            chunk_ids = [row.chunk_id for row in rows]
-            deleted = len(chunk_ids)
+            query = db.query(ParentChunk).filter(ParentChunk.filename == filename)
+            if doc_version is not None:
+                query = query.filter(ParentChunk.doc_version == int(doc_version))
+            rows = query.all()
+            deleted = len(rows)
             if deleted > 0:
-                db.query(ParentChunk).filter(ParentChunk.filename == filename).delete(synchronize_session=False)
+                for row in rows:
+                    self._cache.delete(self._cache_key(row.chunk_id, row.doc_version))
+                    db.delete(row)
                 db.commit()
-                for chunk_id in chunk_ids:
-                    self._cache.delete(self._cache_key(chunk_id))
             return deleted
         finally:
             db.close()

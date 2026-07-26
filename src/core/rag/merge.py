@@ -48,7 +48,9 @@ class AutoMerger:
         if not merge_parent_ids:
             return docs, 0
 
-        parent_docs = self._parent_store.get_documents_by_ids(merge_parent_ids)
+        # 版本随子块传递:同名文档新旧版本共存窗口内也只会合并到同版本父块
+        refs = [(pid, groups[pid][0].get("doc_version")) for pid in merge_parent_ids]
+        parent_docs = self._parent_store.get_documents_by_refs(refs)
         parent_map = {item.get("chunk_id", ""): item for item in parent_docs if item.get("chunk_id")}
 
         merged_docs: List[dict] = []

@@ -43,12 +43,12 @@ class TestRegistryTransitionEnforcement:
         return client.app.state.container.document_registry
 
     def test_registry_rejects_illegal_transition(self, registry):
-        record = registry.create_or_replace("guard.docx", "Word")
+        record = registry.create_version("guard.docx", "Word")
         with pytest.raises(InvalidStateTransition):
             registry.transition(record["id"], DocumentStatus.ACTIVE)  # uploaded → active 非法
 
     def test_registry_records_history_with_timestamps(self, registry):
-        record = registry.create_or_replace("hist.docx", "Word")
+        record = registry.create_version("hist.docx", "Word")
         registry.transition(record["id"], DocumentStatus.PARSING)
         updated = registry.transition(record["id"], DocumentStatus.CHUNKING)
         statuses = [h["status"] for h in updated["status_history"]]

@@ -117,9 +117,9 @@ class TestStartupRecovery:
 
     def test_in_flight_documents_marked_failed(self, tmp_path):
         registry = FakeDocumentRegistry()
-        stuck = registry.create_or_replace("卡住.docx", "Word")
+        stuck = registry.create_version("卡住.docx", "Word")
         registry.transition(stuck["id"], DocumentStatus.PARSING)
-        healthy = registry.create_or_replace("完好.docx", "Word")
+        healthy = registry.create_version("完好.docx", "Word")
         for status in (DocumentStatus.PARSING, DocumentStatus.CHUNKING, DocumentStatus.INDEXING, DocumentStatus.ACTIVE):
             registry.transition(healthy["id"], status)
 
@@ -132,7 +132,7 @@ class TestStartupRecovery:
 
     def test_recovered_document_can_retry(self, tmp_path):
         registry = FakeDocumentRegistry()
-        record = registry.create_or_replace("恢复.docx", "Word")
+        record = registry.create_version("恢复.docx", "Word")
         registry.transition(record["id"], DocumentStatus.PARSING)
 
         service = self._service(tmp_path, registry)

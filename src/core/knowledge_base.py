@@ -38,17 +38,25 @@ class KnowledgeBaseService:
         self._registry = registry
         self.upload_dir = Path(upload_dir)
 
-    def _remove_bm25_stats_for_filename(self, filename: str) -> None:
-        """删除该文件对应 chunk 前,先从持久化 BM25 统计中对称扣减。"""
-        rows = self._vector_store.query_all(
-            filter_expr=f'filename == "{filename}"',
-            output_fields=["text"],
-        )
+    def _remove_vector_data(self, filter_expr: str) -> None:
+        """按过滤条件删除向量数据,并对称扣减 BM25 统计。"""
+        rows = self._vector_store.query_all(filter_expr=filter_expr, output_fields=["text"])
         texts = [r.get("text") or "" for r in rows]
         self._embedder.increment_remove_documents(texts)
+        self._vector_store.delete(filter_expr)
+
+    def _cleanup_version_data(self, filename: str, version: int) -> None:
+        """清理指定版本的三处数据(幂等:重试与旧版本清理共用)。"""
+        self._remove_vector_data(f'filename == "{filename}" and doc_version == {int(version)}')
+        self._parent_store.delete_by_filename(filename, doc_version=int(version))
 
     def list_documents(self) -> list[dict]:
         """文档列表:直接来自 documents 表(唯一事实源),不再扫描向量库。"""
+        latest: dict[str, dict] = {}
+        for record in self._registry.list_documents():
+            current = latest.get(record["filename"])
+            if current is None or record["version"] > current["version"]:
+                latest[record["filename"]] = record
         return [
             {
                 "filename": record["filename"],
@@ -60,7 +68,7 @@ class KnowledgeBaseService:
                 "failed_stage": record["failed_stage"],
                 "error_message": record["error_message"],
             }
-            for record in self._registry.list_documents()
+            for record in latest.values()
         ]
 
     def get_document_status(self, filename: str) -> dict | None:
@@ -73,26 +81,11 @@ class KnowledgeBaseService:
         if not filename.lower().endswith(SUPPORTED_SUFFIXES):
             raise ValidationError("仅支持 PDF、Word 和 Excel 文档")
 
-    def _cleanup_previous_data(self, filename: str) -> None:
-        """清理同名文档旧数据(BM25 统计/向量/父块)。
-
-        迁移期与旧行为一致:清理失败不阻断上传(ticket 12 将纳入状态机)。
-        """
-        try:
-            self._remove_bm25_stats_for_filename(filename)
-        except Exception:
-            pass
-        try:
-            self._vector_store.delete(f'filename == "{filename}"')
-        except Exception:
-            pass
-        try:
-            self._parent_store.delete_by_filename(filename)
-        except Exception:
-            pass
-
     def begin_upload(self, filename: str, content: bytes) -> dict:
-        """接收上传:保存文件并创建 documents 记录(uploaded),立即返回。"""
+        """接收上传:保存文件并创建新版本 documents 记录(uploaded),立即返回。
+
+        旧 active 版本保持可检索,直到新版本就绪后原子切换(零空窗更新)。
+        """
         self.validate_filename(filename)
 
         os.makedirs(self.upload_dir, exist_ok=True)
@@ -100,20 +93,27 @@ class KnowledgeBaseService:
         with open(file_path, "wb") as f:
             f.write(content)
 
-        return self._registry.create_or_replace(filename, file_type_of(filename))
+        return self._registry.create_version(filename, file_type_of(filename))
 
     def process_document(self, document_id: int, filename: str, raise_errors: bool = False):
-        """后台摄取:按状态机推进;以文件名为幂等键,重试前清理该文档已写入的部分数据。
+        """后台摄取:按状态机推进;以 (文件名, 版本) 为幂等键。
 
+        写入全程旧版本继续服务;就绪后 activate 原子切换,再后台清理被取代版本。
         后台任务模式(raise_errors=False)下异常不向上抛,失败信息落在 documents 记录。
         """
+        record = self._registry.get(document_id)
+        version = record["version"]
+
         stage = "parsing"
         try:
             self._vector_store.init_collection()
-            self._cleanup_previous_data(filename)
+            # 幂等:清理本版本可能存在的部分写入(重试场景)
+            self._cleanup_version_data(filename, version)
 
             self._registry.transition(document_id, DocumentStatus.PARSING)
             chunks = self._pipeline.parse_chunks(str(self.upload_dir / filename), filename)
+            for chunk in chunks:
+                chunk["doc_version"] = version
 
             stage = "chunking"
             self._registry.transition(document_id, DocumentStatus.CHUNKING)
@@ -124,7 +124,11 @@ class KnowledgeBaseService:
             self._pipeline.index(parent_docs, leaf_docs)
 
             self._registry.update_counts(document_id, len(parent_docs), len(leaf_docs))
-            self._registry.transition(document_id, DocumentStatus.ACTIVE)
+            # 原子切换:本版本 active,同名旧 active 同事务置 superseded
+            self._registry.activate(document_id)
+
+            # 后台清理被取代/遗留版本的三处数据
+            self._cleanup_stale_versions(filename, keep_version=version)
 
             return IngestResult(
                 filename=filename, parent_count=len(parent_docs), leaf_count=len(leaf_docs)
@@ -137,6 +141,18 @@ class KnowledgeBaseService:
             if raise_errors:
                 raise
             return None
+
+    def _cleanup_stale_versions(self, filename: str, keep_version: int) -> None:
+        """清理 superseded 与更早的 failed 版本;清理失败不影响已激活的新版本。"""
+        try:
+            for record in self._registry.list_by_filename(filename):
+                if record["version"] == keep_version:
+                    continue
+                if record["status"] in (DocumentStatus.SUPERSEDED.value, DocumentStatus.FAILED.value):
+                    self._cleanup_version_data(filename, record["version"])
+                    self._registry.delete_record(record["id"])
+        except Exception:
+            pass
 
     def upload(self, filename: str, content: bytes) -> IngestResult:
         """同步上传(单测/内部工具用):接收 + 摄取一步完成,失败抛出。"""
@@ -172,10 +188,13 @@ class KnowledgeBaseService:
         return recovered
 
     def delete(self, filename: str) -> int:
-        """删除文档的向量/父块数据与 documents 记录,返回删除的向量条数。"""
+        """删除文档全部版本的向量/父块数据与 documents 记录,返回删除的向量条数。"""
         self._vector_store.init_collection()
 
-        self._remove_bm25_stats_for_filename(filename)
+        rows = self._vector_store.query_all(
+            filter_expr=f'filename == "{filename}"', output_fields=["text"]
+        )
+        self._embedder.increment_remove_documents([r.get("text") or "" for r in rows])
         result = self._vector_store.delete(f'filename == "{filename}"')
         self._parent_store.delete_by_filename(filename)
         self._registry.delete_by_filename(filename)

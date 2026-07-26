@@ -32,8 +32,8 @@ class DocumentRegistry:
     def __init__(self, session_factory=SessionLocal):
         self._session_factory = session_factory
 
-    def create_or_replace(self, filename: str, file_type: str) -> dict:
-        """为(重新)上传创建新生命周期记录;同名旧记录被替换,版本号递增。"""
+    def create_version(self, filename: str, file_type: str) -> dict:
+        """为(重新)上传创建新版本生命周期记录;旧记录保留(active 版本继续服务)。"""
         db = self._session_factory()
         try:
             now = datetime.utcnow()
@@ -44,9 +44,6 @@ class DocumentRegistry:
                 .first()
             )
             version = existing.version + 1 if existing else 1
-            if existing:
-                db.delete(existing)
-                db.flush()
 
             row = Document(
                 filename=filename,
@@ -93,6 +90,93 @@ class DocumentRegistry:
             db.commit()
             db.refresh(row)
             return _to_dict(row)
+        finally:
+            db.close()
+
+    def activate(self, document_id: int) -> dict:
+        """原子切换:目标版本置 active,同名旧 active 版本同事务置 superseded。"""
+        db = self._session_factory()
+        try:
+            row = self._get_row(db, document_id)
+            validate_transition(row.status, DocumentStatus.ACTIVE.value)
+
+            now = datetime.utcnow()
+            old_actives = (
+                db.query(Document)
+                .filter(
+                    Document.filename == row.filename,
+                    Document.status == DocumentStatus.ACTIVE.value,
+                    Document.id != row.id,
+                )
+                .all()
+            )
+            for old in old_actives:
+                validate_transition(old.status, DocumentStatus.SUPERSEDED.value)
+                old.status = DocumentStatus.SUPERSEDED.value
+                old.status_history = (old.status_history or []) + [
+                    {"status": DocumentStatus.SUPERSEDED.value, "at": now.isoformat()}
+                ]
+                old.updated_at = now
+
+            row.status = DocumentStatus.ACTIVE.value
+            row.failed_stage = None
+            row.error_message = None
+            row.status_history = (row.status_history or []) + [
+                {"status": DocumentStatus.ACTIVE.value, "at": now.isoformat()}
+            ]
+            row.updated_at = now
+            db.commit()
+            db.refresh(row)
+            return _to_dict(row)
+        finally:
+            db.close()
+
+    def active_version_map(self) -> dict:
+        """{filename: active_version}:检索按 active 版本过滤的依据。"""
+        db = self._session_factory()
+        try:
+            rows = (
+                db.query(Document.filename, Document.version)
+                .filter(Document.status == DocumentStatus.ACTIVE.value)
+                .all()
+            )
+            return {filename: version for filename, version in rows}
+        finally:
+            db.close()
+
+    def get_active_record(self, filename: str) -> dict | None:
+        db = self._session_factory()
+        try:
+            row = (
+                db.query(Document)
+                .filter(
+                    Document.filename == filename,
+                    Document.status == DocumentStatus.ACTIVE.value,
+                )
+                .first()
+            )
+            return _to_dict(row) if row else None
+        finally:
+            db.close()
+
+    def list_by_filename(self, filename: str) -> list[dict]:
+        db = self._session_factory()
+        try:
+            rows = (
+                db.query(Document)
+                .filter(Document.filename == filename)
+                .order_by(Document.version.asc())
+                .all()
+            )
+            return [_to_dict(row) for row in rows]
+        finally:
+            db.close()
+
+    def delete_record(self, document_id: int) -> None:
+        db = self._session_factory()
+        try:
+            db.query(Document).filter(Document.id == document_id).delete(synchronize_session=False)
+            db.commit()
         finally:
             db.close()
 

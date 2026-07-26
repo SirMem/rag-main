@@ -20,23 +20,36 @@ class FakeMilvusManager:
         "root_chunk_id",
         "chunk_level",
         "chunk_idx",
+        "doc_version",
     ]
 
     def __init__(self):
         self.rows: list[dict] = []
         self._auto_id = 0
 
-    @staticmethod
-    def _match(row: dict, expr: str) -> bool:
+    @classmethod
+    def _match(cls, row: dict, expr: str) -> bool:
         expr = (expr or "").strip()
         if not expr:
             return True
+        return all(cls._match_clause(row, clause.strip()) for clause in expr.split(" and "))
+
+    @staticmethod
+    def _match_clause(row: dict, expr: str) -> bool:
         m = re.fullmatch(r'filename\s*==\s*"([^"]*)"', expr)
         if m:
             return row.get("filename") == m.group(1)
         m = re.fullmatch(r"chunk_level\s*==\s*(\d+)", expr)
         if m:
             return int(row.get("chunk_level", 0)) == int(m.group(1))
+        m = re.fullmatch(r"doc_version\s*==\s*(\d+)", expr)
+        if m:
+            version = row.get("doc_version")
+            return version is not None and int(version) == int(m.group(1))
+        m = re.fullmatch(r"doc_version\s*!=\s*(\d+)", expr)
+        if m:
+            version = row.get("doc_version")
+            return version is not None and int(version) != int(m.group(1))
         m = re.fullmatch(r"chunk_id in \[(.*)\]", expr)
         if m:
             ids = re.findall(r'"([^"]*)"', m.group(1))
@@ -86,8 +99,11 @@ class FakeMilvusManager:
         for score, row in scored[:top_k]:
             formatted = {"id": row.get("id"), "score": float(score)}
             for field in self.RESULT_FIELDS:
-                default = 0 if field in ("page_number", "chunk_level", "chunk_idx") else ""
-                formatted[field] = row.get(field, default)
+                if field == "doc_version":
+                    formatted[field] = row.get(field)
+                else:
+                    default = 0 if field in ("page_number", "chunk_level", "chunk_idx") else ""
+                    formatted[field] = row.get(field, default)
             results.append(formatted)
         return results
 
@@ -102,10 +118,10 @@ class FakeMilvusManager:
 
 
 class FakeParentChunkStore:
-    """ParentChunkStorePort 的内存实现。"""
+    """ParentChunkStorePort 的内存实现,按 (chunk_id, doc_version) 定位。"""
 
     def __init__(self):
-        self.chunks: dict[str, dict] = {}
+        self.chunks: dict[tuple, dict] = {}
 
     def upsert_documents(self, docs):
         count = 0
@@ -113,17 +129,31 @@ class FakeParentChunkStore:
             chunk_id = (doc.get("chunk_id") or "").strip()
             if not chunk_id:
                 continue
-            self.chunks[chunk_id] = dict(doc)
+            version = int(doc.get("doc_version", 0) or 0)
+            self.chunks[(chunk_id, version)] = dict(doc)
             count += 1
         return count
 
-    def get_documents_by_ids(self, chunk_ids):
-        return [self.chunks[c] for c in chunk_ids if c in self.chunks]
+    def get_documents_by_refs(self, refs):
+        results = []
+        for chunk_id, version in refs:
+            if version is not None and (chunk_id, int(version)) in self.chunks:
+                results.append(self.chunks[(chunk_id, int(version))])
+            elif version is None:
+                matches = [v for (cid, _), v in self.chunks.items() if cid == chunk_id]
+                if matches:
+                    results.append(matches[0])
+        return results
 
-    def delete_by_filename(self, filename):
-        doomed = [k for k, v in self.chunks.items() if v.get("filename") == filename]
-        for k in doomed:
-            self.chunks.pop(k)
+    def delete_by_filename(self, filename, doc_version=None):
+        doomed = [
+            key
+            for key, value in self.chunks.items()
+            if value.get("filename") == filename
+            and (doc_version is None or key[1] == int(doc_version))
+        ]
+        for key in doomed:
+            self.chunks.pop(key)
         return len(doomed)
 
 
@@ -138,11 +168,9 @@ class FakeDocumentRegistry:
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
 
-    def create_or_replace(self, filename, file_type):
+    def create_version(self, filename, file_type):
         old = [r for r in self.records.values() if r["filename"] == filename]
         version = max((r["version"] for r in old), default=0) + 1
-        for r in old:
-            self.records.pop(r["id"])
         self._next_id += 1
         now = self._now()
         record = {
@@ -178,6 +206,50 @@ class FakeDocumentRegistry:
         return self.transition(
             document_id, DocumentStatus.FAILED, failed_stage=stage, error_message=error_message
         )
+
+    def activate(self, document_id):
+        record = self.records[document_id]
+        validate_transition(record["status"], DocumentStatus.ACTIVE.value)
+        for other in self.records.values():
+            if (
+                other["filename"] == record["filename"]
+                and other["id"] != document_id
+                and other["status"] == DocumentStatus.ACTIVE.value
+            ):
+                validate_transition(other["status"], DocumentStatus.SUPERSEDED.value)
+                other["status"] = DocumentStatus.SUPERSEDED.value
+                other["status_history"] = other["status_history"] + [
+                    {"status": DocumentStatus.SUPERSEDED.value, "at": self._now()}
+                ]
+        record["status"] = DocumentStatus.ACTIVE.value
+        record["failed_stage"] = None
+        record["error_message"] = None
+        record["status_history"] = record["status_history"] + [
+            {"status": DocumentStatus.ACTIVE.value, "at": self._now()}
+        ]
+        return dict(record)
+
+    def active_version_map(self):
+        return {
+            r["filename"]: r["version"]
+            for r in self.records.values()
+            if r["status"] == DocumentStatus.ACTIVE.value
+        }
+
+    def get_active_record(self, filename):
+        for r in self.records.values():
+            if r["filename"] == filename and r["status"] == DocumentStatus.ACTIVE.value:
+                return dict(r)
+        return None
+
+    def list_by_filename(self, filename):
+        return sorted(
+            (dict(r) for r in self.records.values() if r["filename"] == filename),
+            key=lambda r: r["version"],
+        )
+
+    def delete_record(self, document_id):
+        self.records.pop(document_id, None)
 
     def update_counts(self, document_id, parent_count, leaf_count):
         self.records[document_id]["parent_count"] = parent_count

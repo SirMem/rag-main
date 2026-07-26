@@ -145,6 +145,7 @@ class MilvusManager:
                 "root_chunk_id",
                 "chunk_level",
                 "chunk_idx",
+                "doc_version",
             ],
             limit=len(ids),
         )
@@ -176,6 +177,7 @@ class MilvusManager:
             "root_chunk_id",
             "chunk_level",
             "chunk_idx",
+            "doc_version",
         ]
         
         # 密集向量搜索请求
@@ -222,6 +224,7 @@ class MilvusManager:
                     "root_chunk_id": hit.get("root_chunk_id", ""),
                     "chunk_level": hit.get("chunk_level", 0),
                     "chunk_idx": hit.get("chunk_idx", 0),
+                    "doc_version": hit.get("doc_version"),
                     "score": hit.get("distance", 0.0)
                 })
         
@@ -247,6 +250,7 @@ class MilvusManager:
                 "root_chunk_id",
                 "chunk_level",
                 "chunk_idx",
+                "doc_version",
             ],
             filter=filter_expr,
         )
@@ -265,6 +269,7 @@ class MilvusManager:
                     "root_chunk_id": hit.get("entity", {}).get("root_chunk_id", ""),
                     "chunk_level": hit.get("entity", {}).get("chunk_level", 0),
                     "chunk_idx": hit.get("entity", {}).get("chunk_idx", 0),
+                    "doc_version": hit.get("entity", {}).get("doc_version"),
                     "score": hit.get("distance", 0.0)
                 })
         

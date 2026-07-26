@@ -76,21 +76,23 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
     )
     chat_model = o.get("chat_model") or build_chat_model(settings)
 
+    document_registry = o.get("document_registry") or DocumentRegistry(
+        session_factory=o.get("session_factory") or SessionLocal
+    )
+
     rag_engine = o.get("rag_engine") or RagEngine(
         retriever=HybridRetriever(
             embedder=embedding_service,
             vector_store=milvus_manager,
             reranker=reranker,
             merger=AutoMerger(parent_store=parent_chunk_store),
+            active_versions_provider=document_registry.active_version_map,
         ),
         expander=QueryExpander(lambda: build_expansion_model(settings)),
         grader_factory=lambda: build_grader_model(settings),
         router_factory=lambda: build_router_model(settings),
     )
 
-    document_registry = o.get("document_registry") or DocumentRegistry(
-        session_factory=o.get("session_factory") or SessionLocal
-    )
     identity_service = o.get("identity_service") or IdentityService(UserRepository())
     conversation_store = o.get("conversation_store") or ConversationStore(cache=cache)
     chat_service = o.get("chat_service") or ChatService(

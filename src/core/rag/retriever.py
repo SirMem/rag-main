@@ -9,12 +9,35 @@ from src.core.config import get_settings
 
 
 class HybridRetriever:
-    def __init__(self, embedder, vector_store, reranker, merger, settings_provider=get_settings):
+    def __init__(
+        self,
+        embedder,
+        vector_store,
+        reranker,
+        merger,
+        settings_provider=get_settings,
+        active_versions_provider=None,
+    ):
         self._embedder = embedder
         self._vector_store = vector_store
         self._reranker = reranker
         self._merger = merger
         self._settings = settings_provider
+        self._active_versions = active_versions_provider
+
+    def _gate_active_versions(self, docs):
+        """只保留处于 active 版本的分块;无版本信息的旧数据放行(兼容)。"""
+        if self._active_versions is None:
+            return docs
+        active = self._active_versions()
+        kept = []
+        for doc in docs:
+            version = doc.get("doc_version")
+            if version is None:
+                kept.append(doc)  # 迁移前写入的旧数据
+            elif active.get(doc.get("filename")) == version:
+                kept.append(doc)
+        return kept
 
     def retrieve(self, query: str, top_k: int = 5) -> Dict[str, Any]:
         s = self._settings()
@@ -30,6 +53,7 @@ class HybridRetriever:
                 top_k=candidate_k,
                 filter_expr=filter_expr,
             )
+            retrieved = self._gate_active_versions(retrieved)
             return self._post_process(query, retrieved, top_k, candidate_k, s, "hybrid")
         except Exception:
             try:
@@ -39,6 +63,7 @@ class HybridRetriever:
                     top_k=candidate_k,
                     filter_expr=filter_expr,
                 )
+                retrieved = self._gate_active_versions(retrieved)
                 return self._post_process(query, retrieved, top_k, candidate_k, s, "dense_fallback")
             except Exception:
                 return {

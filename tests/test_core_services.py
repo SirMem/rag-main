@@ -97,7 +97,9 @@ class _RecordingPipeline:
         return parents, leaves
 
     def index(self, parents, leaves):
-        pass
+        self.embedder.increment_add_documents([leaf["text"] for leaf in leaves])
+        self.vector_store.insert([dict(leaf, dense_embedding=[0.1], sparse_embedding={}) for leaf in leaves])
+        self.parent_store.upsert_documents(parents)
 
 
 class TestKnowledgeBaseService:
@@ -107,6 +109,9 @@ class TestKnowledgeBaseService:
         self.parent_store = FakeParentChunkStore()
         self.embedder = EmbeddingService(state_path=tmp_path / "bm25.json")
         self.pipeline = _RecordingPipeline()
+        self.pipeline.vector_store = self.vector_store
+        self.pipeline.parent_store = self.parent_store
+        self.pipeline.embedder = self.embedder
         self.registry = FakeDocumentRegistry()
         return KnowledgeBaseService(
             vector_store=self.vector_store,
@@ -124,25 +129,27 @@ class TestKnowledgeBaseService:
             service.validate_filename("notes.txt")
         service.validate_filename("报告.pdf")
 
-    def test_upload_cleans_old_data_then_ingests(self, service):
-        # 预置同名文档旧数据
-        self.vector_store.insert([
-            {"filename": "报告.docx", "file_type": "Word", "chunk_level": 3, "text": "旧内容", "chunk_id": "old"}
-        ])
-        self.parent_store.upsert_documents([{"chunk_id": "old-p", "filename": "报告.docx", "text": "旧父块"}])
-        self.embedder.increment_add_documents(["旧内容"])
+    def test_upload_replaces_old_version_after_switch(self, service):
+        # v1 完整上传后,重新上传产生 v2:旧版本数据在切换后被清理
+        service.upload("报告.docx", b"v1")
+        v1_rows = self.vector_store.query('filename == "报告.docx"')
+        assert v1_rows and all(r["doc_version"] == 1 for r in v1_rows)
 
-        service.upload("报告.docx", b"binary")
+        service.upload("报告.docx", b"v2")
 
-        assert self.pipeline.calls == ["报告.docx"]
-        assert self.vector_store.query('filename == "报告.docx"') == []  # 旧向量已清理
-        assert self.parent_store.chunks == {}
-        assert self.embedder._total_docs == 0  # BM25 统计对称扣减
-        assert (service.upload_dir / "报告.docx").read_bytes() == b"binary"
-        # documents 记录经状态机推进到 active
-        record = self.registry.get_by_filename("报告.docx")
-        assert record["status"] == "active"
-        assert [h["status"] for h in record["status_history"]] == [
+        assert self.pipeline.calls == ["报告.docx", "报告.docx"]
+        rows = self.vector_store.query('filename == "报告.docx"')
+        assert rows and all(r["doc_version"] == 2 for r in rows)  # v1 向量已清理
+        assert all(key[1] == 2 for key in self.parent_store.chunks)  # v1 父块已清理
+        # BM25 统计只保留一个版本的语料(2 个叶子块)
+        assert self.embedder._total_docs == 2
+        assert (service.upload_dir / "报告.docx").read_bytes() == b"v2"
+        # documents 只剩 v2 一条 active 记录(superseded v1 已清理)
+        records = self.registry.list_by_filename("报告.docx")
+        assert len(records) == 1
+        assert records[0]["version"] == 2
+        assert records[0]["status"] == "active"
+        assert [h["status"] for h in records[0]["status_history"]] == [
             "uploaded", "parsing", "chunking", "indexing", "active"
         ]
 

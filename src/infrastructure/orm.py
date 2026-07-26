@@ -71,6 +71,7 @@ class ParentChunk(Base):
     __tablename__ = "parent_chunks"
 
     chunk_id: Mapped[str] = mapped_column(String(512), primary_key=True)
+    doc_version: Mapped[int] = mapped_column(Integer, primary_key=True, default=0)
     text: Mapped[str] = mapped_column(Text, nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     file_type: Mapped[str] = mapped_column(String(50), default="", nullable=False)
