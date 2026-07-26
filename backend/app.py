@@ -31,6 +31,8 @@ async def lifespan(app: FastAPI):
     container = composition.build_container(settings)
     app.state.container = container
     init_db()
+    # 启动自愈:进程中断时停留在中间状态的文档标记为 failed 供重试
+    container.knowledge_service.recover_stale_documents()
     yield
 
 

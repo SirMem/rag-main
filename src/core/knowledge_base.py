@@ -9,7 +9,7 @@ from pathlib import Path
 
 from src.models.document_status import DocumentStatus
 from src.models.domain import IngestResult
-from src.models.errors import ValidationError
+from src.models.errors import ConflictError, NotFoundError, ValidationError
 
 _FILE_TYPES = {
     ".pdf": "PDF",
@@ -91,26 +91,29 @@ class KnowledgeBaseService:
         except Exception:
             pass
 
-    def upload(self, filename: str, content: bytes) -> IngestResult:
-        """覆盖式上传:documents 记录先行,摄取按状态机推进。"""
+    def begin_upload(self, filename: str, content: bytes) -> dict:
+        """接收上传:保存文件并创建 documents 记录(uploaded),立即返回。"""
         self.validate_filename(filename)
 
         os.makedirs(self.upload_dir, exist_ok=True)
-        self._vector_store.init_collection()
+        file_path = self.upload_dir / filename
+        with open(file_path, "wb") as f:
+            f.write(content)
 
-        record = self._registry.create_or_replace(filename, file_type_of(filename))
-        document_id = record["id"]
+        return self._registry.create_or_replace(filename, file_type_of(filename))
 
+    def process_document(self, document_id: int, filename: str, raise_errors: bool = False):
+        """后台摄取:按状态机推进;以文件名为幂等键,重试前清理该文档已写入的部分数据。
+
+        后台任务模式(raise_errors=False)下异常不向上抛,失败信息落在 documents 记录。
+        """
         stage = "parsing"
         try:
+            self._vector_store.init_collection()
             self._cleanup_previous_data(filename)
 
-            file_path = self.upload_dir / filename
-            with open(file_path, "wb") as f:
-                f.write(content)
-
             self._registry.transition(document_id, DocumentStatus.PARSING)
-            chunks = self._pipeline.parse_chunks(str(file_path), filename)
+            chunks = self._pipeline.parse_chunks(str(self.upload_dir / filename), filename)
 
             stage = "chunking"
             self._registry.transition(document_id, DocumentStatus.CHUNKING)
@@ -127,8 +130,46 @@ class KnowledgeBaseService:
                 filename=filename, parent_count=len(parent_docs), leaf_count=len(leaf_docs)
             )
         except Exception as exc:
-            self._registry.fail(document_id, stage, str(exc))
-            raise
+            try:
+                self._registry.fail(document_id, stage, str(exc))
+            except Exception:
+                pass
+            if raise_errors:
+                raise
+            return None
+
+    def upload(self, filename: str, content: bytes) -> IngestResult:
+        """同步上传(单测/内部工具用):接收 + 摄取一步完成,失败抛出。"""
+        record = self.begin_upload(filename, content)
+        return self.process_document(record["id"], filename, raise_errors=True)
+
+    def retry(self, filename: str) -> dict:
+        """失败文档重试:回到 uploaded 状态;调用方随后重新调度 process_document。"""
+        record = self._registry.get_by_filename(filename)
+        if not record:
+            raise NotFoundError(f"文档不存在: {filename}")
+        if record["status"] != DocumentStatus.FAILED.value:
+            raise ConflictError(f"只有失败状态的文档可以重试(当前: {record['status']})")
+        if not (self.upload_dir / filename).exists():
+            raise ValidationError("原始文件已不存在，请重新上传")
+        return self._registry.transition(record["id"], DocumentStatus.UPLOADED)
+
+    def recover_stale_documents(self) -> int:
+        """启动自愈:进程崩溃时停留在中间状态的文档标记为 failed 供重试。"""
+        in_flight = {
+            DocumentStatus.UPLOADED.value,
+            DocumentStatus.PARSING.value,
+            DocumentStatus.CHUNKING.value,
+            DocumentStatus.INDEXING.value,
+        }
+        recovered = 0
+        for record in self._registry.list_documents():
+            if record["status"] not in in_flight:
+                continue
+            stage = record["status"] if record["status"] != DocumentStatus.UPLOADED.value else "parsing"
+            self._registry.fail(record["id"], stage, "进程中断，摄取未完成；可重试")
+            recovered += 1
+        return recovered
 
     def delete(self, filename: str) -> int:
         """删除文档的向量/父块数据与 documents 记录,返回删除的向量条数。"""

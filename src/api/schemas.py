@@ -119,10 +119,26 @@ class DocumentListResponse(BaseModel):
     documents: List[DocumentInfo]
 
 
-class DocumentUploadResponse(BaseModel):
+class DocumentUploadAccepted(BaseModel):
+    document_id: int
     filename: str
-    chunks_processed: int
+    version: int
+    status: str
     message: str
+
+
+class DocumentStatusResponse(BaseModel):
+    document_id: int
+    filename: str
+    version: int
+    status: str
+    file_type: str
+    failed_stage: Optional[str] = None
+    error_message: Optional[str] = None
+    parent_count: int
+    leaf_count: int
+    created_at: str
+    updated_at: str
 
 
 class DocumentDeleteResponse(BaseModel):

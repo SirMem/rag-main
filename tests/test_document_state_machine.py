@@ -82,7 +82,7 @@ class TestDocumentStatusOverApi:
         return auth_headers("sm-admin", role="admin", admin_code="admin-code-123")
 
     def test_successful_upload_visible_as_active(self, client, admin, parse_stub):
-        assert _upload(client, admin).status_code == 200
+        assert _upload(client, admin).status_code == 202
 
         documents = client.get("/documents", headers=admin).json()["documents"]
         assert len(documents) == 1
@@ -101,7 +101,7 @@ class TestDocumentStatusOverApi:
         monkeypatch.setattr(loader_module.DocumentLoader, "load_document", _broken)
 
         response = _upload(client, admin, filename="坏文档.docx")
-        assert response.status_code == 500
+        assert response.status_code == 202  # 受理成功,失败信息经状态接口暴露
 
         documents = client.get("/documents", headers=admin).json()["documents"]
         assert len(documents) == 1

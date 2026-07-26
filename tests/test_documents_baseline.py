@@ -41,14 +41,15 @@ def test_document_list_initially_empty(client, auth_headers):
     assert response.json() == {"documents": []}
 
 
-def test_upload_stores_leaf_chunks_only(client, auth_headers, parse_stub):
+def test_upload_accepted_and_processed(client, auth_headers, parse_stub):
     admin = auth_headers("admin2", role="admin", admin_code="admin-code-123")
     response = _upload(client, admin)
-    assert response.status_code == 200
+    assert response.status_code == 202  # 异步语义:立即受理,后台摄取
     body = response.json()
     assert body["filename"] == "测试文档.docx"
-    assert body["chunks_processed"] == 2  # 仅 L3 叶子块入向量库
-    assert "成功上传" in body["message"]
+    assert body["document_id"] > 0
+    assert body["version"] == 1
+    assert body["status"] == "uploaded"
 
     documents = client.get("/documents", headers=admin).json()["documents"]
     assert len(documents) == 1
