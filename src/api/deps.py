@@ -2,14 +2,13 @@
 from fastapi import Depends, Request
 from fastapi.security import OAuth2PasswordBearer
 
-from src.infrastructure.database import SessionLocal
 from src.models.domain import UserRecord
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 
-def get_db():
-    db = SessionLocal()
+def get_db(request: Request):
+    db = request.app.state.container.session_factory()
     try:
         yield db
     finally:

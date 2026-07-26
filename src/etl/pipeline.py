@@ -3,16 +3,8 @@
 依赖经 ports 注入(EmbedderPort/VectorStorePort/ParentChunkStorePort),
 可用 fake 在无 Docker 环境下测试;不依赖 FastAPI 或 HTTP 请求对象。
 """
-from dataclasses import dataclass
-
+from src.models.domain import IngestResult
 from src.models.errors import DocumentProcessingError
-
-
-@dataclass
-class IngestResult:
-    filename: str
-    parent_count: int
-    leaf_count: int
 
 
 class IngestionPipeline:

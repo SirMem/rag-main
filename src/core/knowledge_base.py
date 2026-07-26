@@ -6,7 +6,7 @@
 import os
 from pathlib import Path
 
-from src.etl.pipeline import IngestResult
+from src.models.domain import IngestResult
 from src.models.errors import ValidationError
 
 SUPPORTED_SUFFIXES = (".pdf", ".docx", ".doc", ".xlsx", ".xls")

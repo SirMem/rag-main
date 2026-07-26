@@ -84,7 +84,7 @@ class _RecordingPipeline:
         self.calls = []
 
     def ingest_file(self, file_path, filename):
-        from src.etl.pipeline import IngestResult
+        from src.models.domain import IngestResult
 
         self.calls.append(filename)
         return IngestResult(filename=filename, parent_count=2, leaf_count=3)

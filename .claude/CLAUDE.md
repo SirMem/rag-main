@@ -18,22 +18,23 @@
 | 前端 | 原生 HTML/JS/CSS（计划迁移 Vue 3 + Vite） | - |
 | 包管理 | uv (pyproject.toml + uv.lock) | - |
 
-## 目录结构
+## 目录结构(2026-07 架构重构后)
 
 ```
 rag-main/
-├── backend/               # 后端（当前为平铺结构，重构中）
-│   ├── app.py             # create_app 入口，挂载路由与前端静态文件
-│   ├── api.py             # 所有 HTTP 路由（auth/chat/sessions/documents）
-│   ├── agent.py           # 对话 Agent 与会话存储
-│   ├── rag_pipeline.py    # LangGraph RAG 流程编排
-│   ├── document_loader.py # 文档解析与 L1/L2/L3 分块
-│   ├── embedding.py       # BGE-M3 稠密向量 + BM25 稀疏向量
-│   ├── milvus_client.py / milvus_writer.py  # Milvus 读写
-│   ├── parent_chunk_store.py               # PG 父块存储
-│   ├── auth.py / models.py / schemas.py / database.py / cache.py
-├── frontend/              # index.html + script.js + style.css
-├── docker-compose.yml     # postgres / redis / milvus(etcd+minio) / attu
+├── src/
+│   ├── api/             # 薄路由(routes_auth/sessions/chat/documents)、schemas、deps、errors
+│   ├── core/            # config、identity、chat、knowledge_base、agent_tools、execution_context
+│   │   └── rag/         # RagEngine 深模块:retriever/merge/expansion/trace/graph
+│   ├── etl/             # chunking(三级分块)、loader(解析)、pipeline(摄取)
+│   ├── infrastructure/  # database/orm/redis_cache/milvus/embedding/rerank/llm/
+│   │                    # conversation_store/user_repository/parent_chunk_store
+│   ├── models/          # domain(领域模型)、errors(领域错误)
+│   └── composition.py   # Composition root(lifespan 统一装配,测试经 overrides 注入 fake)
+├── backend/app.py       # 兼容启动入口(python backend/app.py)
+├── tests/               # 行为基线 + 并发隔离 + 单测 + 架构守卫(78 个,uv run pytest)
+├── frontend/            # index.html + script.js + style.css
+├── docker-compose.yml   # postgres / redis / milvus(etcd+minio) / attu
 └── pyproject.toml
 ```
 
@@ -57,15 +58,18 @@ rag-main/
 - 流式接口 `/chat/stream` 使用 SSE（`text/event-stream`），事件为 JSON：`{"type": ..., "content": ...}`，错误也通过 `type: "error"` 事件下发
 - 错误响应使用 FastAPI `HTTPException`，detail 为中文描述
 
-### 架构演进方向（重构时遵循）
+### 架构约束（重构 spec 已完成,以下为硬性规则）
 
-按已确认的改进规划推进，新代码应符合目标分层：
+1. 依赖只朝内:api → core → models;infrastructure 实现 core ports;违反会被 `tests/test_architecture.py` 拦截
+2. 请求级状态只存在于 `ChatExecution`,禁止模块级可变全局
+3. 配置只经 `src/core/config.py` 读取;禁止散落 os.getenv(有守卫测试)
+4. 异常使用 `src/models/errors.py` 领域错误,由 `src/api/errors.py` 统一映射;禁止正则解析错误字符串、禁止 `except: pass`
+5. async 端点中的阻塞调用必须经 `anyio.to_thread.run_sync`
+6. 任何行为改动前后运行 `uv run pytest`,基线必须全绿
 
-1. 分层：`api/`（薄路由）→ `services/`（业务编排）→ `rag/`（纯领域逻辑，不依赖 FastAPI）→ `infra/`（Milvus/PG/Redis/LLM 适配）
-2. 用 FastAPI lifespan + Depends 管理客户端生命周期，逐步淘汰模块顶层单例
-3. 文档摄取引入 `documents` 状态机表（uploaded → parsing → chunking → indexing → active/failed）+ 版本化，解决 PG/Milvus 双写一致性
-4. 同步阻塞调用（Milvus/embedding/rerank/DB）在 async 端点中须经 `anyio.to_thread.run_sync` 包裹
-5. 配置统一收口到 pydantic-settings；异常使用领域异常体系，禁止正则解析错误字符串
+### 后续演进（一致性 spec,见 docs/rag-ingestion-consistency.spec.md）
+
+文档摄取引入 `documents` 状态机表（uploaded → parsing → chunking → indexing → active/failed）+ 版本化，解决 PG/Milvus 双写一致性;上传异步化;会话追加写入;BM25 单进程守卫
 
 ## 与 Claude Code 协作
 

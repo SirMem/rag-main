@@ -17,6 +17,7 @@ from src.core.rag.retriever import HybridRetriever
 from src.etl.loader import DocumentLoader
 from src.etl.pipeline import IngestionPipeline
 from src.infrastructure.conversation_store import ConversationStore
+from src.infrastructure.database import SessionLocal
 from src.infrastructure.embedding import EmbeddingService
 from src.infrastructure.llm import (
     build_chat_model,
@@ -37,6 +38,7 @@ DEFAULT_UPLOAD_DIR = REPO_ROOT / "data" / "documents"
 @dataclass
 class Container:
     settings: Settings
+    session_factory: Any
     cache: Any
     embedding_service: Any
     milvus_manager: Any
@@ -99,6 +101,7 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
 
     return Container(
         settings=settings,
+        session_factory=o.get("session_factory") or SessionLocal,
         cache=cache,
         embedding_service=embedding_service,
         milvus_manager=milvus_manager,

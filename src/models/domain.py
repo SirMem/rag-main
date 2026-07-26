@@ -53,3 +53,12 @@ class RetrievedChunk:
     rerank_score: Optional[float] = None
     merged_from_children: bool = False
     merged_child_count: int = 0
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    """文档摄取结果。"""
+
+    filename: str
+    parent_count: int
+    leaf_count: int

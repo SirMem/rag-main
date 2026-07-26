@@ -7,12 +7,18 @@ from uuid import uuid4
 from dotenv import load_dotenv
 from langsmith import evaluate
 
-# 将 backend 路径添加到 sys.path，以便导入你的 Agent 模块
-backend_path = os.path.join(os.path.dirname(__file__), "backend")
-if backend_path not in sys.path:
-    sys.path.append(backend_path)
+# 经 composition root 装配后使用 ChatService(重构后的正式入口)
+repo_root = os.path.dirname(os.path.abspath(__file__))
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
-chat_with_agent = importlib.import_module("agent").chat_with_agent
+from src import composition  # noqa: E402
+
+_container = composition.build_container()
+
+
+def chat_with_agent(message, user_id="eval_user", session_id="eval_session"):
+    return _container.chat_service.chat(message, user_id, session_id)
 
 load_dotenv()
 
