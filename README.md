@@ -21,7 +21,12 @@ backend/app.py       # 兼容启动入口
 ```
 
 关键机制:请求级 `ChatExecution` 贯穿 Agent→LangGraph→检索工具(并发隔离);
-所有配置经 `src/core/config.py` 的 pydantic-settings 收口;重资源由 lifespan 装配。
+所有配置经 `src/core/config.py` 的 pydantic-settings 收口;重资源由 lifespan 装配;
+文档摄取由 `documents` 状态机驱动(上传 202 异步、失败可重试、版本化零空窗更新)。
+
+**部署约束**:默认稀疏检索策略 `self_built_bm25` 使用进程内 BM25 统计文件,
+仅支持单 worker 部署(`WEB_CONCURRENCY>1` 时启动即失败并说明原因);
+稀疏检索位于可切换策略接口之后,未来可无缝切换 Milvus 原生 BM25。
 
 ## 运行测试
 

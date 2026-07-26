@@ -67,9 +67,13 @@ rag-main/
 5. async 端点中的阻塞调用必须经 `anyio.to_thread.run_sync`
 6. 任何行为改动前后运行 `uv run pytest`,基线必须全绿
 
-### 后续演进（一致性 spec,见 docs/rag-ingestion-consistency.spec.md）
+### 一致性机制（一致性 spec 已完成,见 docs/rag-ingestion-consistency.spec.md）
 
-文档摄取引入 `documents` 状态机表（uploaded → parsing → chunking → indexing → active/failed）+ 版本化，解决 PG/Milvus 双写一致性;上传异步化;会话追加写入;BM25 单进程守卫
+- `documents` 表是文档生命周期唯一事实源;状态机 uploaded→parsing→chunking→indexing→active(+deleting/failed/superseded),转移规则在 `src/models/document_status.py`
+- 上传 202 异步 + 状态查询 + 失败重试(幂等);版本化写入、原子切换、检索按 active 版本过滤
+- 会话消息追加写入(seq 序号),摘要检查点存会话 metadata,禁止全删全写
+- 表结构变更必须走 Alembic 迁移(`alembic/versions/`),禁止手改
+- 自建 BM25 仅支持单 worker(启动守卫);稀疏检索经 SparseVectorStrategyPort 可切换
 
 ## 与 Claude Code 协作
 

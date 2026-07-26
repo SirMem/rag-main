@@ -53,6 +53,22 @@ class EmbedderPort(Protocol):
 
 
 @runtime_checkable
+class SparseVectorStrategyPort(Protocol):
+    """稀疏检索策略:查询/文档稀疏向量生成 + 语料统计增减。
+
+    现实现:自建 BM25(src.core.rag.sparse.EmbedderBackedSparseStrategy);
+    未来可新增 Milvus 原生 BM25 Function 实现,调用方无需改动。
+    """
+
+    name: str
+
+    def sparse_for_query(self, text: str) -> dict: ...
+    def sparse_for_documents(self, texts: list[str]) -> list[dict]: ...
+    def on_documents_added(self, texts: list[str]) -> None: ...
+    def on_documents_removed(self, texts: list[str]) -> None: ...
+
+
+@runtime_checkable
 class RerankerPort(Protocol):
     """二阶段精排(现实现:外部 Rerank HTTP API,失败降级)。
 

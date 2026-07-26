@@ -30,19 +30,26 @@ def file_type_of(filename: str) -> str:
 
 
 class KnowledgeBaseService:
-    def __init__(self, vector_store, parent_store, embedder, pipeline, registry, upload_dir: Path):
+    def __init__(self, vector_store, parent_store, embedder, pipeline, registry,
+                 upload_dir: Path, sparse_strategy=None):
         self._vector_store = vector_store
         self._parent_store = parent_store
         self._embedder = embedder
         self._pipeline = pipeline
         self._registry = registry
+        self._sparse_strategy = sparse_strategy
         self.upload_dir = Path(upload_dir)
+
+    def _on_texts_removed(self, texts: list[str]) -> None:
+        if self._sparse_strategy is not None:
+            self._sparse_strategy.on_documents_removed(texts)
+        else:
+            self._embedder.increment_remove_documents(texts)
 
     def _remove_vector_data(self, filter_expr: str) -> None:
         """按过滤条件删除向量数据,并对称扣减 BM25 统计。"""
         rows = self._vector_store.query_all(filter_expr=filter_expr, output_fields=["text"])
-        texts = [r.get("text") or "" for r in rows]
-        self._embedder.increment_remove_documents(texts)
+        self._on_texts_removed([r.get("text") or "" for r in rows])
         self._vector_store.delete(filter_expr)
 
     def _cleanup_version_data(self, filename: str, version: int) -> None:
@@ -205,7 +212,7 @@ class KnowledgeBaseService:
         rows = self._vector_store.query_all(
             filter_expr=f'filename == "{filename}"', output_fields=["text"]
         )
-        self._embedder.increment_remove_documents([r.get("text") or "" for r in rows])
+        self._on_texts_removed([r.get("text") or "" for r in rows])
         result = self._vector_store.delete(f'filename == "{filename}"')
         self._parent_store.delete_by_filename(filename)
         return result.get("delete_count", 0) if isinstance(result, dict) else 0

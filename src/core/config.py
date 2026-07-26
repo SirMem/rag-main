@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     # 服务
     host: str = "0.0.0.0"
     port: int = 8000
+    # 部署 worker 数声明(WEB_CONCURRENCY);自建 BM25 策略要求单 worker
+    web_concurrency: int = 1
 
     # PostgreSQL
     database_url: str = "postgresql+psycopg2://postgres:postgres@localhost:5432/langchain_app"
@@ -33,6 +35,7 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-m3"
     embedding_device: str = "cpu"
     bm25_state_path: str = ""  # 空值时使用 data/bm25_state.json
+    sparse_strategy: str = "self_built_bm25"  # 稀疏检索策略(可切换)
 
     # LLM
     ark_api_key: str = ""

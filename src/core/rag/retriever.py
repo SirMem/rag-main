@@ -17,6 +17,7 @@ class HybridRetriever:
         merger,
         settings_provider=get_settings,
         active_versions_provider=None,
+        sparse_strategy=None,
     ):
         self._embedder = embedder
         self._vector_store = vector_store
@@ -24,6 +25,7 @@ class HybridRetriever:
         self._merger = merger
         self._settings = settings_provider
         self._active_versions = active_versions_provider
+        self._sparse_strategy = sparse_strategy
 
     def _gate_active_versions(self, docs):
         """只保留处于 active 版本的分块;无版本信息的旧数据放行(兼容)。"""
@@ -45,7 +47,10 @@ class HybridRetriever:
         filter_expr = f"chunk_level == {s.leaf_retrieve_level}"
         try:
             dense_embedding = self._embedder.get_embeddings([query])[0]
-            sparse_embedding = self._embedder.get_sparse_embedding(query)
+            if self._sparse_strategy is not None:
+                sparse_embedding = self._sparse_strategy.sparse_for_query(query)
+            else:
+                sparse_embedding = self._embedder.get_sparse_embedding(query)
 
             retrieved = self._vector_store.hybrid_retrieve(
                 dense_embedding=dense_embedding,

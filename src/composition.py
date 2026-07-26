@@ -14,6 +14,7 @@ from src.core.rag.engine import RagEngine
 from src.core.rag.expansion import QueryExpander
 from src.core.rag.merge import AutoMerger
 from src.core.rag.retriever import HybridRetriever
+from src.core.rag.sparse import EmbedderBackedSparseStrategy
 from src.etl.loader import DocumentLoader
 from src.etl.pipeline import IngestionPipeline
 from src.infrastructure.conversation_store import ConversationStore
@@ -36,6 +37,21 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_UPLOAD_DIR = REPO_ROOT / "data" / "documents"
 
 
+SPARSE_STRATEGIES = {
+    "self_built_bm25": EmbedderBackedSparseStrategy,
+}
+
+
+def enforce_runtime_constraints(settings: Settings, sparse_strategy) -> None:
+    """自建 BM25 依赖进程内共享统计文件:多 worker 部署会静默错乱,启动即失败。"""
+    if getattr(sparse_strategy, "requires_single_process", False) and settings.web_concurrency > 1:
+        raise RuntimeError(
+            f"稀疏检索策略 {sparse_strategy.name} 使用进程内 BM25 统计文件,"
+            f"仅支持单 worker 部署;当前 WEB_CONCURRENCY={settings.web_concurrency}。"
+            "请改为单 worker,或切换 SPARSE_STRATEGY 到引擎原生实现。"
+        )
+
+
 @dataclass
 class Container:
     settings: Settings
@@ -46,6 +62,7 @@ class Container:
     ingestion_pipeline: Any
     parent_chunk_store: Any
     reranker: Any
+    sparse_strategy: Any
     loader: Any
     chat_model: Any
     rag_engine: Any
@@ -67,12 +84,24 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
     milvus_manager = o.get("milvus_manager") or MilvusManager(settings)
     parent_chunk_store = o.get("parent_chunk_store") or ParentChunkStore(cache=cache)
     reranker = o.get("reranker") or HttpReranker(settings)
+
+    sparse_strategy = o.get("sparse_strategy")
+    if sparse_strategy is None:
+        strategy_cls = SPARSE_STRATEGIES.get(settings.sparse_strategy)
+        if strategy_cls is None:
+            raise RuntimeError(
+                f"未知的稀疏检索策略: {settings.sparse_strategy}(可选: {sorted(SPARSE_STRATEGIES)})"
+            )
+        sparse_strategy = strategy_cls(embedding_service)
+    enforce_runtime_constraints(settings, sparse_strategy)
+
     loader = o.get("loader") or DocumentLoader()
     ingestion_pipeline = o.get("ingestion_pipeline") or IngestionPipeline(
         loader=loader,
         embedder=embedding_service,
         vector_store=milvus_manager,
         parent_store=parent_chunk_store,
+        sparse_strategy=sparse_strategy,
     )
     chat_model = o.get("chat_model") or build_chat_model(settings)
 
@@ -87,6 +116,7 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
             reranker=reranker,
             merger=AutoMerger(parent_store=parent_chunk_store),
             active_versions_provider=document_registry.active_version_map,
+            sparse_strategy=sparse_strategy,
         ),
         expander=QueryExpander(lambda: build_expansion_model(settings)),
         grader_factory=lambda: build_grader_model(settings),
@@ -105,6 +135,7 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         pipeline=ingestion_pipeline,
         registry=document_registry,
         upload_dir=DEFAULT_UPLOAD_DIR,
+        sparse_strategy=sparse_strategy,
     )
 
     return Container(
@@ -116,6 +147,7 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         ingestion_pipeline=ingestion_pipeline,
         parent_chunk_store=parent_chunk_store,
         reranker=reranker,
+        sparse_strategy=sparse_strategy,
         loader=loader,
         chat_model=chat_model,
         rag_engine=rag_engine,

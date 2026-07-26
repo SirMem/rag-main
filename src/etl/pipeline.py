@@ -8,12 +8,14 @@ from src.models.errors import DocumentProcessingError
 
 
 class IngestionPipeline:
-    def __init__(self, loader, embedder, vector_store, parent_store, write_batch_size: int = 50):
+    def __init__(self, loader, embedder, vector_store, parent_store,
+                 write_batch_size: int = 50, sparse_strategy=None):
         self._loader = loader
         self._embedder = embedder
         self._vector_store = vector_store
         self._parent_store = parent_store
         self._write_batch_size = write_batch_size
+        self._sparse_strategy = sparse_strategy
 
     def parse_chunks(self, file_path: str, filename: str) -> list[dict]:
         """解析阶段:加载文档并做三级分块。"""
@@ -58,13 +60,20 @@ class IngestionPipeline:
         self._vector_store.init_collection()
 
         all_texts = [doc["text"] for doc in documents]
-        self._embedder.increment_add_documents(all_texts)
+        if self._sparse_strategy is not None:
+            self._sparse_strategy.on_documents_added(all_texts)
+        else:
+            self._embedder.increment_add_documents(all_texts)
 
         total = len(documents)
         for i in range(0, total, self._write_batch_size):
             batch = documents[i : i + self._write_batch_size]
             texts = [doc["text"] for doc in batch]
-            dense_embeddings, sparse_embeddings = self._embedder.get_all_embeddings(texts)
+            dense_embeddings = self._embedder.get_embeddings(texts)
+            if self._sparse_strategy is not None:
+                sparse_embeddings = self._sparse_strategy.sparse_for_documents(texts)
+            else:
+                sparse_embeddings = self._embedder.get_sparse_embeddings(texts)
 
             insert_data = [
                 {
