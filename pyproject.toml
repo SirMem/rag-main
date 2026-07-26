@@ -32,11 +32,22 @@ dependencies = [
     "redis>=5.2.1",
     "passlib[bcrypt]>=1.7.4",
     "python-jose[cryptography]>=3.3.0",
+    "pydantic-settings>=2.13.1",
+    "alembic>=1.18.5",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [project.optional-dependencies]
 study = [
     "langchain-classic>=0.2.0",
     "chromadb>=0.5.5",
     "bilibili-api-python>=17.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=9.1.1",
 ]

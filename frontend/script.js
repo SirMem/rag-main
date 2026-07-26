@@ -447,24 +447,84 @@ createApp({
                     throw new Error(error.detail || 'Upload failed');
                 }
 
-                const data = await response.json();
-                this.uploadProgress = data.message;
-
+                // 202:已受理,后台摄取;轮询状态接口展示进度
+                const accepted = await response.json();
                 this.selectedFile = null;
                 if (this.$refs.fileInput) {
                     this.$refs.fileInput.value = '';
                 }
 
-                await this.loadDocuments();
+                const finalStatus = await this.pollDocumentStatus(accepted.filename);
+                if (finalStatus && finalStatus.status === 'active') {
+                    this.uploadProgress = `处理完成：${accepted.filename}（叶子分块 ${finalStatus.leaf_count} 个）`;
+                    setTimeout(() => { this.uploadProgress = ''; }, 3000);
+                } else if (finalStatus && finalStatus.status === 'failed') {
+                    this.uploadProgress = `处理失败（${finalStatus.failed_stage} 阶段）：${finalStatus.error_message || '未知原因'}，可在列表中重试`;
+                } else {
+                    this.uploadProgress = '仍在后台处理中，可稍后刷新列表查看状态';
+                }
 
-                setTimeout(() => {
-                    this.uploadProgress = '';
-                }, 3000);
+                await this.loadDocuments();
 
             } catch (error) {
                 this.uploadProgress = '上传失败：' + error.message;
             } finally {
                 this.isUploading = false;
+            }
+        },
+
+        statusStageLabel(status) {
+            const labels = {
+                uploaded: '排队中',
+                parsing: '解析中',
+                chunking: '分块中',
+                indexing: '写入向量库',
+                active: '已就绪',
+                failed: '处理失败',
+                deleting: '删除中',
+            };
+            return labels[status] || status;
+        },
+
+        async pollDocumentStatus(filename, maxAttempts = 150, intervalMs = 800) {
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                try {
+                    const response = await this.authFetch(`/documents/${encodeURIComponent(filename)}/status`);
+                    if (response.ok) {
+                        const status = await response.json();
+                        if (status.status === 'active' || status.status === 'failed') {
+                            return status;
+                        }
+                        this.uploadProgress = `${this.statusStageLabel(status.status)}…（${filename}）`;
+                    }
+                } catch (error) {
+                    // 网络抖动:继续轮询
+                }
+                await new Promise(resolve => setTimeout(resolve, intervalMs));
+            }
+            return null;
+        },
+
+        async retryDocument(filename) {
+            try {
+                const response = await this.authFetch(`/documents/${encodeURIComponent(filename)}/retry`, {
+                    method: 'POST'
+                });
+                if (!response.ok) {
+                    const error = await response.json().catch(() => ({}));
+                    throw new Error(error.detail || 'Retry failed');
+                }
+                this.uploadProgress = `已重新调度 ${filename} 的摄取…`;
+                const finalStatus = await this.pollDocumentStatus(filename);
+                if (finalStatus && finalStatus.status === 'active') {
+                    this.uploadProgress = `重试成功：${filename}`;
+                    setTimeout(() => { this.uploadProgress = ''; }, 3000);
+                } else if (finalStatus && finalStatus.status === 'failed') {
+                    this.uploadProgress = `重试仍失败（${finalStatus.failed_stage} 阶段）：${finalStatus.error_message || '未知原因'}`;
+                }
+                await this.loadDocuments();
+            } catch (error) {
+                alert('重试失败：' + error.message);
             }
         },
 

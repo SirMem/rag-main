@@ -135,11 +135,24 @@
                                     <div class="document-meta">
                                         <span>{{ doc.file_type }}</span>
                                         <span>{{ doc.chunk_count }} 个文本片段</span>
+                                        <span v-if="doc.status && doc.status !== 'active'"
+                                              :title="doc.error_message || ''"
+                                              :style="{color: doc.status === 'failed' ? '#e74c3c' : '#e67e22'}">
+                                            {{ statusStageLabel(doc.status) }}<template v-if="doc.failed_stage">（{{ doc.failed_stage }} 阶段）</template>
+                                        </span>
                                     </div>
                                 </div>
                             </div>
-                            <button 
-                                @click="deleteDocument(doc.filename)" 
+                            <button
+                                v-if="doc.status === 'failed'"
+                                @click="retryDocument(doc.filename)"
+                                class="btn-secondary"
+                                title="重试摄取"
+                            >
+                                <i class="fas fa-redo"></i>
+                            </button>
+                            <button
+                                @click="deleteDocument(doc.filename)"
                                 class="btn-danger"
                                 title="删除文档"
                             >
