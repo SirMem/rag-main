@@ -1,4 +1,3 @@
-import os
 import base64
 import hashlib
 import hmac
@@ -11,12 +10,7 @@ from sqlalchemy.orm import Session
 
 from database import SessionLocal
 from models import User
-
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "change-this-secret")
-ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))
-ADMIN_INVITE_CODE = os.getenv("ADMIN_INVITE_CODE", "")
-PBKDF2_ROUNDS = int(os.getenv("PASSWORD_PBKDF2_ROUNDS", "310000"))
+from src.core.config import get_settings
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
@@ -66,26 +60,30 @@ def get_password_hash(password: str) -> str:
     if not password:
         raise ValueError("password is required")
 
-    salt = os.urandom(16)
+    import os as _os
+
+    rounds = get_settings().password_pbkdf2_rounds
+    salt = _os.urandom(16)
     digest = hashlib.pbkdf2_hmac(
         "sha256",
         password.encode("utf-8"),
         salt,
-        PBKDF2_ROUNDS,
+        rounds,
     )
     salt_b64 = base64.b64encode(salt).decode("ascii")
     digest_b64 = base64.b64encode(digest).decode("ascii")
-    return f"pbkdf2_sha256${PBKDF2_ROUNDS}${salt_b64}${digest_b64}"
+    return f"pbkdf2_sha256${rounds}${salt_b64}${digest_b64}"
 
 
 def create_access_token(username: str, role: str) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    settings = get_settings()
+    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.jwt_expire_minutes)
     payload = {
         "sub": username,
         "role": role,
         "exp": expire,
     }
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
 def authenticate_user(db: Session, username: str, password: str) -> User | None:
@@ -103,8 +101,9 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         detail="无效或过期的认证令牌",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    settings = get_settings()
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
         username = payload.get("sub")
         if not username:
             raise credentials_exception
@@ -127,6 +126,7 @@ def resolve_role(requested_role: str | None, admin_code: str | None) -> str:
     role = (requested_role or "user").strip().lower()
     if role != "admin":
         return "user"
-    if ADMIN_INVITE_CODE and admin_code == ADMIN_INVITE_CODE:
+    invite_code = get_settings().admin_invite_code
+    if invite_code and admin_code == invite_code:
         return "admin"
     raise HTTPException(status_code=403, detail="管理员邀请码错误")

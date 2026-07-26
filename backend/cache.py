@@ -1,15 +1,18 @@
 import json
-import os
 from typing import Any, Optional
 
 import redis
 
 
 class RedisCache:
-    def __init__(self):
-        self.redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-        self.key_prefix = os.getenv("REDIS_KEY_PREFIX", "supermew")
-        self.default_ttl = int(os.getenv("REDIS_CACHE_TTL_SECONDS", "300"))
+    def __init__(self, settings=None):
+        if settings is None:
+            from src.core.config import get_settings
+
+            settings = get_settings()
+        self.redis_url = settings.redis_url
+        self.key_prefix = settings.redis_key_prefix
+        self.default_ttl = settings.redis_cache_ttl_seconds
         self._client = None
 
     def _get_client(self):
@@ -52,4 +55,5 @@ class RedisCache:
             return
 
 
-cache = RedisCache()
+# 迁移期:由 composition root 在启动时注入实例(不在 import 时创建)
+cache: RedisCache | None = None

@@ -2,13 +2,23 @@
 from datetime import datetime
 from typing import List
 
-from cache import cache
 from database import SessionLocal
 from models import ParentChunk
+
+# 迁移期:由 composition root 注入(模块级引用仅为兼容旧调用方)
+cache = None
 
 
 class ParentChunkStore:
     """基于 PostgreSQL + Redis 的父级分块存储。"""
+
+    def __init__(self, cache=None):
+        if cache is not None:
+            self._cache = cache
+        else:
+            import cache as cache_module
+
+            self._cache = cache_module.cache
 
     @staticmethod
     def _to_dict(item: ParentChunk) -> dict:
@@ -73,7 +83,7 @@ class ParentChunkStore:
                 else:
                     db.add(ParentChunk(chunk_id=chunk_id, **payload))
 
-                cache.set_json(self._cache_key(chunk_id), cache_payload)
+                self._cache.set_json(self._cache_key(chunk_id), cache_payload)
                 upserted += 1
 
             db.commit()
@@ -92,7 +102,7 @@ class ParentChunkStore:
             key = (chunk_id or "").strip()
             if not key:
                 continue
-            cached = cache.get_json(self._cache_key(key))
+            cached = self._cache.get_json(self._cache_key(key))
             if cached:
                 ordered_results[key] = cached
             else:
@@ -105,7 +115,7 @@ class ParentChunkStore:
                 for row in rows:
                     payload = self._to_dict(row)
                     ordered_results[row.chunk_id] = payload
-                    cache.set_json(self._cache_key(row.chunk_id), payload)
+                    self._cache.set_json(self._cache_key(row.chunk_id), payload)
             finally:
                 db.close()
 
@@ -125,7 +135,7 @@ class ParentChunkStore:
                 db.query(ParentChunk).filter(ParentChunk.filename == filename).delete(synchronize_session=False)
                 db.commit()
                 for chunk_id in chunk_ids:
-                    cache.delete(self._cache_key(chunk_id))
+                    self._cache.delete(self._cache_key(chunk_id))
             return deleted
         finally:
             db.close()

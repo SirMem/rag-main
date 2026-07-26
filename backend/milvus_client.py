@@ -1,9 +1,5 @@
 """Milvus 客户端 - 支持密集向量+稀疏向量混合检索"""
-import os
-from dotenv import load_dotenv
 from pymilvus import MilvusClient, DataType, AnnSearchRequest, RRFRanker
-
-load_dotenv()
 
 # Milvus 单次 query 的 limit 上限（超出会报 invalid max query result window）
 QUERY_MAX_LIMIT = 16384
@@ -12,10 +8,15 @@ QUERY_MAX_LIMIT = 16384
 class MilvusManager:
     """Milvus 连接和集合管理 - 支持混合检索"""
 
-    def __init__(self):
-        self.host = os.getenv("MILVUS_HOST", "localhost")
-        self.port = os.getenv("MILVUS_PORT", "19530")
-        self.collection_name = os.getenv("MILVUS_COLLECTION", "embeddings_collection")
+    def __init__(self, settings=None):
+        if settings is None:
+            from src.core.config import get_settings
+
+            settings = get_settings()
+        self._settings = settings
+        self.host = settings.milvus_host
+        self.port = settings.milvus_port
+        self.collection_name = settings.milvus_collection
         self.uri = f"http://{self.host}:{self.port}"
         self.client = None
 
@@ -31,7 +32,7 @@ class MilvusManager:
         :param dense_dim: 密集向量维度；默认读环境变量 DENSE_EMBEDDING_DIM（本地 BAAI/bge-m3 为 1024）
         """
         if dense_dim is None:
-            dense_dim = int(os.getenv("DENSE_EMBEDDING_DIM", "1024"))
+            dense_dim = self._settings.dense_embedding_dim
         client = self._get_client()
         if not client.has_collection(self.collection_name):
             schema = client.create_schema(auto_id=True, enable_dynamic_field=True)

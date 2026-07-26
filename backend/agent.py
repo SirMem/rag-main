@@ -1,23 +1,17 @@
-from dotenv import load_dotenv
-import os
 import json
 import asyncio
-from langchain.chat_models import init_chat_model
 from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage, AIMessage, AIMessageChunk, SystemMessage
 from datetime import datetime
 
-from cache import cache
 from database import SessionLocal
 from execution_context import ChatExecution, QueueEventSink
 from models import User, ChatSession, ChatMessage
 from tools import make_tools
 
-load_dotenv()
-
-API_KEY = os.getenv("ARK_API_KEY")
-MODEL = os.getenv("MODEL")
-BASE_URL = os.getenv("BASE_URL")
+# 迁移期:由 composition root 在启动时注入(不在 import 时创建)
+model = None
+cache = None
 
 SYSTEM_PROMPT = (
     "You are a cute cat bot that loves to help users. "
@@ -221,19 +215,6 @@ class ConversationStorage:
         finally:
             db.close()
 
-
-def _init_model():
-    return init_chat_model(
-        model=MODEL,
-        model_provider="openai",
-        api_key=API_KEY,
-        base_url=BASE_URL,
-        temperature=0.3,
-        stream_usage=True,
-    )
-
-
-model = _init_model()
 
 storage = ConversationStorage()
 

@@ -60,6 +60,7 @@ _fake_hf_module = types.ModuleType("langchain_huggingface")
 _fake_hf_module.HuggingFaceEmbeddings = _FakeHuggingFaceEmbeddings
 sys.modules["langchain_huggingface"] = _fake_hf_module
 
+sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(BACKEND_DIR))
 
 # ---------------------------------------------------------------------------
@@ -220,8 +221,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk  # noqa: E402
 
 import agent as agent_module  # noqa: E402
 import api as api_module  # noqa: E402
-from database import Base, engine  # noqa: E402
-from embedding import embedding_service  # noqa: E402
+from database import Base, get_engine  # noqa: E402
 
 SAMPLE_TRACE = {
     "tool_used": True,
@@ -292,13 +292,14 @@ def client():
 @pytest.fixture(autouse=True)
 def clean_state(client, monkeypatch, tmp_path):
     # 数据库清空
-    with engine.begin() as conn:
+    with get_engine().begin() as conn:
         for table in reversed(Base.metadata.sorted_tables):
             conn.execute(table.delete())
     # 内存 Milvus 与缓存清空
     MILVUS_ROWS.clear()
     CACHE_STORE.clear()
-    # BM25 统计重置
+    # BM25 统计重置(实例来自 composition root 装配的容器)
+    embedding_service = client.app.state.container.embedding_service
     embedding_service._vocab.clear()
     embedding_service._doc_freq.clear()
     embedding_service._vocab_counter = 0

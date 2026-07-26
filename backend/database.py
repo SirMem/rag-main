@@ -1,26 +1,30 @@
-import os
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql+psycopg2://postgres:postgres@localhost:5432/langchain_app",
-)
+_engine = None
 
-# SQLite is used by the test harness; it needs cross-thread connections.
-_connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-
-engine = create_engine(
-    DATABASE_URL,
-    pool_pre_ping=True,
-    connect_args=_connect_args,
-)
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+# 未绑定的 sessionmaker;init_db 时经 configure 绑定引擎
+SessionLocal = sessionmaker(autoflush=False, autocommit=False, expire_on_commit=False)
 Base = declarative_base()
+
+
+def get_engine():
+    """惰性创建引擎(composition root 初始化时触发,不在 import 时连接)。"""
+    global _engine
+    if _engine is None:
+        from src.core.config import get_settings
+
+        database_url = get_settings().database_url
+        # SQLite is used by the test harness; it needs cross-thread connections.
+        connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
+        _engine = create_engine(database_url, pool_pre_ping=True, connect_args=connect_args)
+    return _engine
 
 
 def init_db() -> None:
     # Delayed import to avoid circular dependency.
     import models  # noqa: F401
 
+    engine = get_engine()
+    SessionLocal.configure(bind=engine)
     Base.metadata.create_all(bind=engine)

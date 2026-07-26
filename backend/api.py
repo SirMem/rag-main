@@ -9,12 +9,7 @@ from sqlalchemy.orm import Session
 
 from agent import chat_with_agent, chat_with_agent_stream, storage
 from auth import authenticate_user, create_access_token, get_current_user, get_db, get_password_hash, require_admin, resolve_role
-from document_loader import DocumentLoader
-from embedding import embedding_service
-from milvus_client import MilvusManager
-from milvus_writer import MilvusWriter
 from models import User
-from parent_chunk_store import ParentChunkStore
 from schemas import (
     AuthResponse,
     ChatRequest,
@@ -37,10 +32,12 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR.parent / "data"
 UPLOAD_DIR = DATA_DIR / "documents"
 
-loader = DocumentLoader()
-parent_chunk_store = ParentChunkStore()
-milvus_manager = MilvusManager()
-milvus_writer = MilvusWriter(embedding_service=embedding_service, milvus_manager=milvus_manager)
+# 迁移期:由 composition root 在启动时注入(不在 import 时创建全局 adapter)
+loader = None
+parent_chunk_store = None
+milvus_manager = None
+milvus_writer = None
+embedding_service = None
 
 router = APIRouter()
 

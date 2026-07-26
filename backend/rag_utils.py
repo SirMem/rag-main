@@ -1,38 +1,29 @@
 from collections import defaultdict
 from typing import List, Tuple, Dict, Any
-import os
 import json
 import requests
-from dotenv import load_dotenv
 
-from milvus_client import MilvusManager
-from embedding import embedding_service as _embedding_service
-from parent_chunk_store import ParentChunkStore
 from langchain.chat_models import init_chat_model
 
-load_dotenv()
+from src.core.config import get_settings
 
-ARK_API_KEY = os.getenv("ARK_API_KEY")
-MODEL = os.getenv("MODEL")
-BASE_URL = os.getenv("BASE_URL")
-RERANK_MODEL = os.getenv("RERANK_MODEL")
-RERANK_BINDING_HOST = os.getenv("RERANK_BINDING_HOST")
-RERANK_API_KEY = os.getenv("RERANK_API_KEY")
-AUTO_MERGE_ENABLED = os.getenv("AUTO_MERGE_ENABLED", "true").lower() != "false"
-AUTO_MERGE_THRESHOLD = int(os.getenv("AUTO_MERGE_THRESHOLD", "2"))
-LEAF_RETRIEVE_LEVEL = int(os.getenv("LEAF_RETRIEVE_LEVEL", "3"))
-
-# 全局初始化检索依赖（与 api 共用 embedding_service，保证 BM25 状态一致）
-_milvus_manager = MilvusManager()
-_parent_chunk_store = ParentChunkStore()
+# 迁移期:由 composition root 在启动时注入(与 api 共用实例,保证 BM25 状态一致)
+_milvus_manager = None
+_parent_chunk_store = None
+_embedding_service = None
 
 _stepback_model = None
 
 
+def _s():
+    return get_settings()
+
+
 def _get_rerank_endpoint() -> str:
-    if not RERANK_BINDING_HOST:
+    host = get_settings().rerank_binding_host
+    if not host:
         return ""
-    host = RERANK_BINDING_HOST.strip().rstrip("/")
+    host = host.strip().rstrip("/")
     return host if host.endswith("/v1/rerank") else f"{host}/v1/rerank"
 
 
@@ -79,27 +70,27 @@ def _merge_to_parent_level(docs: List[dict], threshold: int = 2) -> Tuple[List[d
 
 
 def _auto_merge_documents(docs: List[dict], top_k: int) -> Tuple[List[dict], Dict[str, Any]]:
-    if not AUTO_MERGE_ENABLED or not docs:
+    if not _s().auto_merge_enabled or not docs:
         return docs[:top_k], {
-            "auto_merge_enabled": AUTO_MERGE_ENABLED,
+            "auto_merge_enabled": _s().auto_merge_enabled,
             "auto_merge_applied": False,
-            "auto_merge_threshold": AUTO_MERGE_THRESHOLD,
+            "auto_merge_threshold": _s().auto_merge_threshold,
             "auto_merge_replaced_chunks": 0,
             "auto_merge_steps": 0,
         }
 
     # 两段自动合并：L3->L2，再 L2->L1。
-    merged_docs, merged_count_l3_l2 = _merge_to_parent_level(docs, threshold=AUTO_MERGE_THRESHOLD)
-    merged_docs, merged_count_l2_l1 = _merge_to_parent_level(merged_docs, threshold=AUTO_MERGE_THRESHOLD)
+    merged_docs, merged_count_l3_l2 = _merge_to_parent_level(docs, threshold=_s().auto_merge_threshold)
+    merged_docs, merged_count_l2_l1 = _merge_to_parent_level(merged_docs, threshold=_s().auto_merge_threshold)
 
     merged_docs.sort(key=lambda item: item.get("score", 0.0), reverse=True)
     merged_docs = merged_docs[:top_k]
 
     replaced_count = merged_count_l3_l2 + merged_count_l2_l1
     return merged_docs, {
-        "auto_merge_enabled": AUTO_MERGE_ENABLED,
+        "auto_merge_enabled": _s().auto_merge_enabled,
         "auto_merge_applied": replaced_count > 0,
-        "auto_merge_threshold": AUTO_MERGE_THRESHOLD,
+        "auto_merge_threshold": _s().auto_merge_threshold,
         "auto_merge_replaced_chunks": replaced_count,
         "auto_merge_steps": int(merged_count_l3_l2 > 0) + int(merged_count_l2_l1 > 0),
     }
@@ -108,9 +99,9 @@ def _auto_merge_documents(docs: List[dict], top_k: int) -> Tuple[List[dict], Dic
 def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[dict], Dict[str, Any]]:
     docs_with_rank = [{**doc, "rrf_rank": i} for i, doc in enumerate(docs, 1)]
     meta: Dict[str, Any] = {
-        "rerank_enabled": bool(RERANK_MODEL and RERANK_API_KEY and RERANK_BINDING_HOST),
+        "rerank_enabled": bool(_s().rerank_model and _s().rerank_api_key and _s().rerank_binding_host),
         "rerank_applied": False,
-        "rerank_model": RERANK_MODEL,
+        "rerank_model": _s().rerank_model,
         "rerank_endpoint": _get_rerank_endpoint(),
         "rerank_error": None,
         "candidate_count": len(docs_with_rank),
@@ -119,7 +110,7 @@ def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[di
         return docs_with_rank[:top_k], meta
 
     payload = {
-        "model": RERANK_MODEL,
+        "model": _s().rerank_model,
         "query": query,
         "documents": [doc.get("text", "") for doc in docs_with_rank],
         "top_n": min(top_k, len(docs_with_rank)),
@@ -128,7 +119,7 @@ def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[di
 
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {RERANK_API_KEY}",
+        "Authorization": f"Bearer {_s().rerank_api_key}",
     }
     try:
         meta["rerank_applied"] = True
@@ -165,14 +156,14 @@ def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[di
 
 def _get_stepback_model():
     global _stepback_model
-    if not ARK_API_KEY or not MODEL:
+    if not _s().ark_api_key or not _s().model:
         return None
     if _stepback_model is None:
         _stepback_model = init_chat_model(
-            model=MODEL,
+            model=_s().model,
             model_provider="openai",
-            api_key=ARK_API_KEY,
-            base_url=BASE_URL,
+            api_key=_s().ark_api_key,
+            base_url=_s().base_url,
             temperature=0.2,
         )
     return _stepback_model
@@ -244,7 +235,7 @@ def step_back_expand(query: str) -> dict:
 
 def retrieve_documents(query: str, top_k: int = 5) -> Dict[str, Any]:
     candidate_k = max(top_k * 3, top_k)
-    filter_expr = f"chunk_level == {LEAF_RETRIEVE_LEVEL}"
+    filter_expr = f"chunk_level == {_s().leaf_retrieve_level}"
     try:
         dense_embeddings = _embedding_service.get_embeddings([query])
         dense_embedding = dense_embeddings[0]
@@ -260,7 +251,7 @@ def retrieve_documents(query: str, top_k: int = 5) -> Dict[str, Any]:
         merged_docs, merge_meta = _auto_merge_documents(docs=reranked, top_k=top_k)
         rerank_meta["retrieval_mode"] = "hybrid"
         rerank_meta["candidate_k"] = candidate_k
-        rerank_meta["leaf_retrieve_level"] = LEAF_RETRIEVE_LEVEL
+        rerank_meta["leaf_retrieve_level"] = _s().leaf_retrieve_level
         rerank_meta.update(merge_meta)
         return {"docs": merged_docs, "meta": rerank_meta}
     except Exception:
@@ -276,24 +267,24 @@ def retrieve_documents(query: str, top_k: int = 5) -> Dict[str, Any]:
             merged_docs, merge_meta = _auto_merge_documents(docs=reranked, top_k=top_k)
             rerank_meta["retrieval_mode"] = "dense_fallback"
             rerank_meta["candidate_k"] = candidate_k
-            rerank_meta["leaf_retrieve_level"] = LEAF_RETRIEVE_LEVEL
+            rerank_meta["leaf_retrieve_level"] = _s().leaf_retrieve_level
             rerank_meta.update(merge_meta)
             return {"docs": merged_docs, "meta": rerank_meta}
         except Exception:
             return {
                 "docs": [],
                 "meta": {
-                    "rerank_enabled": bool(RERANK_MODEL and RERANK_API_KEY and RERANK_BINDING_HOST),
+                    "rerank_enabled": bool(_s().rerank_model and _s().rerank_api_key and _s().rerank_binding_host),
                     "rerank_applied": False,
-                    "rerank_model": RERANK_MODEL,
+                    "rerank_model": _s().rerank_model,
                     "rerank_endpoint": _get_rerank_endpoint(),
                     "rerank_error": "retrieve_failed",
                     "retrieval_mode": "failed",
                     "candidate_k": candidate_k,
-                    "leaf_retrieve_level": LEAF_RETRIEVE_LEVEL,
-                    "auto_merge_enabled": AUTO_MERGE_ENABLED,
+                    "leaf_retrieve_level": _s().leaf_retrieve_level,
+                    "auto_merge_enabled": _s().auto_merge_enabled,
                     "auto_merge_applied": False,
-                    "auto_merge_threshold": AUTO_MERGE_THRESHOLD,
+                    "auto_merge_threshold": _s().auto_merge_threshold,
                     "auto_merge_replaced_chunks": 0,
                     "auto_merge_steps": 0,
                     "candidate_count": 0,

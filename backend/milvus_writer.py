@@ -1,14 +1,14 @@
 """文档向量化并写入 Milvus - 支持密集+稀疏向量"""
-from embedding import EmbeddingService, embedding_service as _default_embedding_service
+from embedding import EmbeddingService
 from milvus_client import MilvusManager
 
 
 class MilvusWriter:
-    """文档向量化并写入 Milvus 服务 - 支持混合检索"""
+    """文档向量化并写入 Milvus 服务 - 支持混合检索(依赖由 composition root 显式注入)"""
 
-    def __init__(self, embedding_service: EmbeddingService = None, milvus_manager: MilvusManager = None):
-        self.embedding_service = embedding_service or _default_embedding_service
-        self.milvus_manager = milvus_manager or MilvusManager()
+    def __init__(self, embedding_service: EmbeddingService, milvus_manager: MilvusManager):
+        self.embedding_service = embedding_service
+        self.milvus_manager = milvus_manager
 
     def write_documents(self, documents: list[dict], batch_size: int = 50):
         """

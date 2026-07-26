@@ -1,18 +1,10 @@
 from typing import Any, Literal, TypedDict, List, Optional
-import os
-from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 from langgraph.graph import StateGraph, END
 from pydantic import BaseModel, Field
 
 from rag_utils import retrieve_documents, step_back_expand, generate_hypothetical_document
-
-load_dotenv()
-
-API_KEY = os.getenv("ARK_API_KEY")
-MODEL = os.getenv("MODEL")
-BASE_URL = os.getenv("BASE_URL")
-GRADE_MODEL = os.getenv("GRADE_MODEL", "gpt-4.1")
+from src.core.config import get_settings
 
 _grader_model = None
 _router_model = None
@@ -20,14 +12,15 @@ _router_model = None
 
 def _get_grader_model():
     global _grader_model
-    if not API_KEY or not GRADE_MODEL:
+    settings = get_settings()
+    if not settings.ark_api_key or not settings.grade_model:
         return None
     if _grader_model is None:
         _grader_model = init_chat_model(
-            model=GRADE_MODEL,
+            model=settings.grade_model,
             model_provider="openai",
-            api_key=API_KEY,
-            base_url=BASE_URL,
+            api_key=settings.ark_api_key,
+            base_url=settings.base_url,
             temperature=0,
             stream_usage=True,
         )
@@ -36,14 +29,15 @@ def _get_grader_model():
 
 def _get_router_model():
     global _router_model
-    if not API_KEY or not MODEL:
+    settings = get_settings()
+    if not settings.ark_api_key or not settings.model:
         return None
     if _router_model is None:
         _router_model = init_chat_model(
-            model=MODEL,
+            model=settings.model,
             model_provider="openai",
-            api_key=API_KEY,
-            base_url=BASE_URL,
+            api_key=settings.ark_api_key,
+            base_url=settings.base_url,
             temperature=0,
             stream_usage=True,
         )

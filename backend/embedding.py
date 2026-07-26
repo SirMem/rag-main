@@ -1,36 +1,38 @@
 """文本向量化服务 - 支持密集向量和稀疏向量（BM25），词表与 df 持久化 + 增量更新"""
 import json
 import math
-import os
 import re
 import threading
 from collections import Counter
 from pathlib import Path
 
-from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings
-
-load_dotenv()
 
 _DEFAULT_STATE_PATH = Path(__file__).resolve().parent.parent / "data" / "bm25_state.json"
 
 
-def _create_dense_embedder() -> HuggingFaceEmbeddings:
-    model_name = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
-    device = os.getenv("EMBEDDING_DEVICE", "cpu")
+def _create_dense_embedder(settings) -> HuggingFaceEmbeddings:
     return HuggingFaceEmbeddings(
-        model_name=model_name,
-        model_kwargs={"device": device},
+        model_name=settings.embedding_model,
+        model_kwargs={"device": settings.embedding_device},
         encode_kwargs={"normalize_embeddings": True},
     )
 
 
 class EmbeddingService:
-    """文本向量化服务 - 密集向量本地模型 + BM25 稀疏向量（持久化统计）"""
+    """文本向量化服务 - 密集向量本地模型 + BM25 稀疏向量（持久化统计）
 
-    def __init__(self, state_path: Path | str | None = None):
-        self._embedder = _create_dense_embedder()
-        self._state_path = Path(state_path or os.getenv("BM25_STATE_PATH", _DEFAULT_STATE_PATH))
+    重资源(本地 embedding 模型)在构造时加载;实例由 composition root
+    在应用启动时创建,不在 import 时创建。
+    """
+
+    def __init__(self, state_path: Path | str | None = None, settings=None):
+        if settings is None:
+            from src.core.config import get_settings
+
+            settings = get_settings()
+        self._embedder = _create_dense_embedder(settings)
+        self._state_path = Path(state_path or settings.bm25_state_path or _DEFAULT_STATE_PATH)
         self._lock = threading.Lock()
 
         # BM25 参数
@@ -213,7 +215,3 @@ class EmbeddingService:
         dense_embeddings = self.get_embeddings(texts)
         sparse_embeddings = self.get_sparse_embeddings(texts)
         return dense_embeddings, sparse_embeddings
-
-
-# 全进程唯一实例：写入与检索共用同一份 BM25 持久化状态
-embedding_service = EmbeddingService()

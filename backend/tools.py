@@ -1,16 +1,10 @@
 from typing import Optional
-import os
 import requests
-from dotenv import load_dotenv
 from langchain_core.tools import tool
 
 from execution_context import ChatExecution
 from rag_pipeline import run_rag_graph
-
-load_dotenv()
-
-AMAP_WEATHER_API = os.getenv("AMAP_WEATHER_API")
-AMAP_API_KEY = os.getenv("AMAP_API_KEY")
+from src.core.config import get_settings
 
 TOOL_LIMIT_MESSAGE = (
     "TOOL_CALL_LIMIT_REACHED: search_knowledge_base has already been called once in this turn. "
@@ -25,18 +19,19 @@ def get_current_weather(location: str, extensions: Optional[str] = "base") -> st
     if extensions not in ("base", "all"):
         return "extensions参数错误，请输入base或all"
 
-    if not AMAP_WEATHER_API or not AMAP_API_KEY:
+    settings = get_settings()
+    if not settings.amap_weather_api or not settings.amap_api_key:
         return "天气服务未配置（缺少 AMAP_WEATHER_API 或 AMAP_API_KEY）"
 
     params = {
-        "key": AMAP_API_KEY,
+        "key": settings.amap_api_key,
         "city": location,
         "extensions": extensions,
         "output": "json",
     }
 
     try:
-        resp = requests.get(AMAP_WEATHER_API, params=params, timeout=10)
+        resp = requests.get(settings.amap_weather_api, params=params, timeout=10)
         resp.raise_for_status()
         data = resp.json()
         if data.get("status") != "1":

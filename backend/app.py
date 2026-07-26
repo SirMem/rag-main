@@ -1,22 +1,41 @@
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pathlib import Path
-import os
-
-import api as api_module
-from database import init_db
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
+# 迁移期:src(新结构)与 backend(旧实现)并存,保证两种入口都能解析
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from dotenv import load_dotenv  # noqa: E402
+
+load_dotenv()
+
+import api as api_module  # noqa: E402
+from database import init_db  # noqa: E402
+from src.composition import build_container, wire_legacy_modules  # noqa: E402
+from src.core.config import get_settings  # noqa: E402
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Composition root:启动时统一装配配置、数据库与所有 adapter。"""
+    settings = get_settings()
+    container = build_container(settings)
+    app.state.container = container
+    wire_legacy_modules(container)
+    init_db()
+    yield
+
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="Cute Cat Bot API")
-
-    @app.on_event("startup")
-    async def _startup_init_db():
-        init_db()
+    app = FastAPI(title="Cute Cat Bot API", lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
@@ -51,4 +70,5 @@ app = create_app()
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", 8000)))
+    settings = get_settings()
+    uvicorn.run(app, host=settings.host, port=settings.port)
