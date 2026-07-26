@@ -1,7 +1,7 @@
 """core 业务模块单测:全部注入 fake 依赖,无 Docker/HTTP。"""
 import pytest
 
-from fakes import FakeMilvusManager, FakeParentChunkStore
+from fakes import FakeDocumentRegistry, FakeMilvusManager, FakeParentChunkStore
 from src.core.chat import ChatService
 from src.core.identity import IdentityService, get_password_hash
 from src.core.knowledge_base import KnowledgeBaseService
@@ -80,14 +80,24 @@ class TestIdentityService:
 
 
 class _RecordingPipeline:
+    """按阶段记录调用的管线替身,分块结构与真实三级分块同构。"""
+
     def __init__(self):
         self.calls = []
 
-    def ingest_file(self, file_path, filename):
-        from src.models.domain import IngestResult
+    def parse_chunks(self, file_path, filename):
+        from conftest import make_fake_chunks
 
         self.calls.append(filename)
-        return IngestResult(filename=filename, parent_count=2, leaf_count=3)
+        return make_fake_chunks(filename)
+
+    def partition(self, chunks):
+        parents = [c for c in chunks if c["chunk_level"] in (1, 2)]
+        leaves = [c for c in chunks if c["chunk_level"] == 3]
+        return parents, leaves
+
+    def index(self, parents, leaves):
+        pass
 
 
 class TestKnowledgeBaseService:
@@ -97,11 +107,13 @@ class TestKnowledgeBaseService:
         self.parent_store = FakeParentChunkStore()
         self.embedder = EmbeddingService(state_path=tmp_path / "bm25.json")
         self.pipeline = _RecordingPipeline()
+        self.registry = FakeDocumentRegistry()
         return KnowledgeBaseService(
             vector_store=self.vector_store,
             parent_store=self.parent_store,
             embedder=self.embedder,
             pipeline=self.pipeline,
+            registry=self.registry,
             upload_dir=tmp_path / "docs",
         )
 
@@ -127,6 +139,12 @@ class TestKnowledgeBaseService:
         assert self.parent_store.chunks == {}
         assert self.embedder._total_docs == 0  # BM25 统计对称扣减
         assert (service.upload_dir / "报告.docx").read_bytes() == b"binary"
+        # documents 记录经状态机推进到 active
+        record = self.registry.get_by_filename("报告.docx")
+        assert record["status"] == "active"
+        assert [h["status"] for h in record["status_history"]] == [
+            "uploaded", "parsing", "chunking", "indexing", "active"
+        ]
 
     def test_delete_returns_count_and_decrements_bm25(self, service):
         self.vector_store.insert([
@@ -138,13 +156,30 @@ class TestKnowledgeBaseService:
         assert service.delete("x.docx") == 2
         assert self.embedder._total_docs == 0
 
-    def test_list_documents_aggregates(self, service):
-        self.vector_store.insert([
-            {"filename": "a.docx", "file_type": "Word", "chunk_level": 3, "text": "1", "chunk_id": "1"},
-            {"filename": "a.docx", "file_type": "Word", "chunk_level": 3, "text": "2", "chunk_id": "2"},
-        ])
+    def test_list_documents_reads_registry_not_vector_store(self, service):
+        service.upload("a.docx", b"x")
+        self.vector_store.rows.clear()  # 清空向量库,列表仍来自 documents 表
         docs = service.list_documents()
-        assert docs == [{"filename": "a.docx", "file_type": "Word", "chunk_count": 2}]
+        assert len(docs) == 1
+        assert docs[0]["filename"] == "a.docx"
+        assert docs[0]["chunk_count"] == 2
+        assert docs[0]["status"] == "active"
+        assert docs[0]["version"] == 1
+
+    def test_upload_failure_records_stage_and_reason(self, service, monkeypatch):
+        def _broken_parse(file_path, filename):
+            raise RuntimeError("corrupt document")
+
+        monkeypatch.setattr(self.pipeline, "parse_chunks", _broken_parse)
+        import pytest as _pytest
+
+        with _pytest.raises(RuntimeError):
+            service.upload("bad.docx", b"x")
+
+        record = self.registry.get_by_filename("bad.docx")
+        assert record["status"] == "failed"
+        assert record["failed_stage"] == "parsing"
+        assert "corrupt document" in record["error_message"]
 
 
 class _StatusError(Exception):

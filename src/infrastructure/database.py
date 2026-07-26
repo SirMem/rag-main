@@ -22,10 +22,27 @@ def get_engine():
     return _engine
 
 
+def _run_migrations(engine) -> None:
+    """执行 Alembic 迁移(documents 等由迁移管理的表)。"""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cfg = Config(str(repo_root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(repo_root / "alembic"))
+    with engine.connect() as connection:
+        cfg.attributes["connection"] = connection
+        command.upgrade(cfg, "head")
+
+
 def init_db() -> None:
     # 延迟导入,确保 ORM 模型注册到 Base.metadata
     from src.infrastructure import orm  # noqa: F401
 
     engine = get_engine()
     SessionLocal.configure(bind=engine)
+    # 先跑迁移(迁移管理的表),再 create_all 兜底遗留表(已存在的表会跳过)
+    _run_migrations(engine)
     Base.metadata.create_all(bind=engine)

@@ -18,6 +18,7 @@ from src.etl.loader import DocumentLoader
 from src.etl.pipeline import IngestionPipeline
 from src.infrastructure.conversation_store import ConversationStore
 from src.infrastructure.database import SessionLocal
+from src.infrastructure.document_registry import DocumentRegistry
 from src.infrastructure.embedding import EmbeddingService
 from src.infrastructure.llm import (
     build_chat_model,
@@ -48,6 +49,7 @@ class Container:
     loader: Any
     chat_model: Any
     rag_engine: Any
+    document_registry: Any
     identity_service: Any
     conversation_store: Any
     chat_service: Any
@@ -86,6 +88,9 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         router_factory=lambda: build_router_model(settings),
     )
 
+    document_registry = o.get("document_registry") or DocumentRegistry(
+        session_factory=o.get("session_factory") or SessionLocal
+    )
     identity_service = o.get("identity_service") or IdentityService(UserRepository())
     conversation_store = o.get("conversation_store") or ConversationStore(cache=cache)
     chat_service = o.get("chat_service") or ChatService(
@@ -96,6 +101,7 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         parent_store=parent_chunk_store,
         embedder=embedding_service,
         pipeline=ingestion_pipeline,
+        registry=document_registry,
         upload_dir=DEFAULT_UPLOAD_DIR,
     )
 
@@ -111,6 +117,7 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         loader=loader,
         chat_model=chat_model,
         rag_engine=rag_engine,
+        document_registry=document_registry,
         identity_service=identity_service,
         conversation_store=conversation_store,
         chat_service=chat_service,

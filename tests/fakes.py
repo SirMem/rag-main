@@ -2,6 +2,9 @@
 import fnmatch
 import json
 import re
+from datetime import datetime, timezone
+
+from src.models.document_status import DocumentStatus, validate_transition
 
 
 class FakeMilvusManager:
@@ -121,6 +124,79 @@ class FakeParentChunkStore:
         doomed = [k for k, v in self.chunks.items() if v.get("filename") == filename]
         for k in doomed:
             self.chunks.pop(k)
+        return len(doomed)
+
+
+class FakeDocumentRegistry:
+    """DocumentRegistry 的内存实现;状态转移复用领域校验规则。"""
+
+    def __init__(self):
+        self.records: dict[int, dict] = {}
+        self._next_id = 0
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def create_or_replace(self, filename, file_type):
+        old = [r for r in self.records.values() if r["filename"] == filename]
+        version = max((r["version"] for r in old), default=0) + 1
+        for r in old:
+            self.records.pop(r["id"])
+        self._next_id += 1
+        now = self._now()
+        record = {
+            "id": self._next_id,
+            "filename": filename,
+            "version": version,
+            "status": DocumentStatus.UPLOADED.value,
+            "file_type": file_type,
+            "failed_stage": None,
+            "error_message": None,
+            "parent_count": 0,
+            "leaf_count": 0,
+            "status_history": [{"status": DocumentStatus.UPLOADED.value, "at": now}],
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.records[record["id"]] = record
+        return dict(record)
+
+    def transition(self, document_id, new_status, failed_stage=None, error_message=None):
+        record = self.records[document_id]
+        validate_transition(record["status"], new_status.value)
+        record["status"] = new_status.value
+        record["failed_stage"] = failed_stage
+        record["error_message"] = error_message
+        record["status_history"] = record["status_history"] + [
+            {"status": new_status.value, "at": self._now()}
+        ]
+        record["updated_at"] = self._now()
+        return dict(record)
+
+    def fail(self, document_id, stage, error_message):
+        return self.transition(
+            document_id, DocumentStatus.FAILED, failed_stage=stage, error_message=error_message
+        )
+
+    def update_counts(self, document_id, parent_count, leaf_count):
+        self.records[document_id]["parent_count"] = parent_count
+        self.records[document_id]["leaf_count"] = leaf_count
+
+    def get(self, document_id):
+        return dict(self.records[document_id])
+
+    def get_by_filename(self, filename):
+        matches = [r for r in self.records.values() if r["filename"] == filename]
+        return dict(max(matches, key=lambda r: r["version"])) if matches else None
+
+    def list_documents(self):
+        return [dict(r) for r in self.records.values()]
+
+    def delete_by_filename(self, filename):
+        doomed = [rid for rid, r in self.records.items() if r["filename"] == filename]
+        for rid in doomed:
+            self.records.pop(rid)
         return len(doomed)
 
 

@@ -29,6 +29,10 @@ class DocumentProcessingError(DomainError):
     """文档解析/分块/入库失败。"""
 
 
+class InvalidStateTransition(DomainError):
+    """文档状态机不允许的状态转移。"""
+
+
 class UpstreamRateLimitError(DomainError):
     """上游模型服务限流/额度限制。"""
 

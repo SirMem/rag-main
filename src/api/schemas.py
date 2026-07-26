@@ -109,6 +109,10 @@ class DocumentInfo(BaseModel):
     file_type: str
     chunk_count: int
     uploaded_at: Optional[str] = None
+    status: Optional[str] = None
+    version: Optional[int] = None
+    failed_stage: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 class DocumentListResponse(BaseModel):

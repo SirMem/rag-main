@@ -47,6 +47,26 @@ class ChatMessage(Base):
     session = relationship("ChatSession", back_populates="messages")
 
 
+class Document(Base):
+    """知识库文档唯一事实源(状态机 + 版本,由 Alembic 迁移管理建表)。"""
+
+    __tablename__ = "documents"
+    __table_args__ = (UniqueConstraint("filename", "version", name="uq_document_filename_version"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    file_type: Mapped[str] = mapped_column(String(50), default="", nullable=False)
+    failed_stage: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parent_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    leaf_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status_history: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class ParentChunk(Base):
     __tablename__ = "parent_chunks"
 

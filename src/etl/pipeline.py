@@ -15,8 +15,8 @@ class IngestionPipeline:
         self._parent_store = parent_store
         self._write_batch_size = write_batch_size
 
-    def ingest_file(self, file_path: str, filename: str) -> IngestResult:
-        """解析并入库单个文档;Leaf-only 存储(L3 入向量库,L1/L2 入父块存储)。"""
+    def parse_chunks(self, file_path: str, filename: str) -> list[dict]:
+        """解析阶段:加载文档并做三级分块。"""
         try:
             chunks = self._loader.load_document(file_path, filename)
         except DocumentProcessingError:
@@ -26,15 +26,26 @@ class IngestionPipeline:
 
         if not chunks:
             raise DocumentProcessingError("文档处理失败，未能提取内容")
+        return chunks
 
+    def partition(self, chunks: list[dict]) -> tuple[list[dict], list[dict]]:
+        """分块整理阶段:拆分父级(L1/L2)与叶子(L3)分块。"""
         parent_docs = [doc for doc in chunks if int(doc.get("chunk_level", 0) or 0) in (1, 2)]
         leaf_docs = [doc for doc in chunks if int(doc.get("chunk_level", 0) or 0) == 3]
         if not leaf_docs:
             raise DocumentProcessingError("文档处理失败，未生成可检索叶子分块")
+        return parent_docs, leaf_docs
 
+    def index(self, parent_docs: list[dict], leaf_docs: list[dict]) -> None:
+        """入库阶段:父块入父级存储,叶子块向量化写入。"""
         self._parent_store.upsert_documents(parent_docs)
         self.write_leaf_documents(leaf_docs)
 
+    def ingest_file(self, file_path: str, filename: str) -> IngestResult:
+        """解析并入库单个文档;Leaf-only 存储(L3 入向量库,L1/L2 入父块存储)。"""
+        chunks = self.parse_chunks(file_path, filename)
+        parent_docs, leaf_docs = self.partition(chunks)
+        self.index(parent_docs, leaf_docs)
         return IngestResult(
             filename=filename, parent_count=len(parent_docs), leaf_count=len(leaf_docs)
         )
