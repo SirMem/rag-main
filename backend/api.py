@@ -3,6 +3,7 @@ import os
 import re
 from pathlib import Path
 
+import anyio.to_thread
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -52,8 +53,7 @@ def _remove_bm25_stats_for_filename(filename: str) -> None:
     embedding_service.increment_remove_documents(texts)
 
 
-@router.post("/auth/register", response_model=AuthResponse)
-async def register(request: RegisterRequest, db: Session = Depends(get_db)):
+def _register_sync(request: RegisterRequest, db: Session) -> AuthResponse:
     username = (request.username or "").strip()
     password = (request.password or "").strip()
     if not username or not password:
@@ -72,13 +72,23 @@ async def register(request: RegisterRequest, db: Session = Depends(get_db)):
     return AuthResponse(access_token=token, username=username, role=role)
 
 
-@router.post("/auth/login", response_model=AuthResponse)
-async def login(request: LoginRequest, db: Session = Depends(get_db)):
+@router.post("/auth/register", response_model=AuthResponse)
+async def register(request: RegisterRequest, db: Session = Depends(get_db)):
+    # 密码哈希与数据库操作均为阻塞调用,移入线程池,避免阻塞事件循环
+    return await anyio.to_thread.run_sync(_register_sync, request, db)
+
+
+def _login_sync(request: LoginRequest, db: Session) -> AuthResponse:
     user = authenticate_user(db, request.username, request.password)
     if not user:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     token = create_access_token(username=user.username, role=user.role)
     return AuthResponse(access_token=token, username=user.username, role=user.role)
+
+
+@router.post("/auth/login", response_model=AuthResponse)
+async def login(request: LoginRequest, db: Session = Depends(get_db)):
+    return await anyio.to_thread.run_sync(_login_sync, request, db)
 
 
 @router.get("/auth/me", response_model=CurrentUserResponse)
@@ -90,6 +100,9 @@ async def me(current_user: User = Depends(get_current_user)):
 async def get_session_messages(session_id: str, current_user: User = Depends(get_current_user)):
     """获取指定会话的所有消息"""
     try:
+        records = await anyio.to_thread.run_sync(
+            storage.get_session_messages, current_user.username, session_id
+        )
         messages = [
             MessageInfo(
                 type=msg["type"],
@@ -97,7 +110,7 @@ async def get_session_messages(session_id: str, current_user: User = Depends(get
                 timestamp=msg["timestamp"],
                 rag_trace=msg.get("rag_trace"),
             )
-            for msg in storage.get_session_messages(current_user.username, session_id)
+            for msg in records
         ]
         return SessionMessagesResponse(messages=messages)
     except Exception as e:
@@ -108,7 +121,8 @@ async def get_session_messages(session_id: str, current_user: User = Depends(get
 async def list_sessions(current_user: User = Depends(get_current_user)):
     """获取当前用户的所有会话列表"""
     try:
-        sessions = [SessionInfo(**item) for item in storage.list_session_infos(current_user.username)]
+        infos = await anyio.to_thread.run_sync(storage.list_session_infos, current_user.username)
+        sessions = [SessionInfo(**item) for item in infos]
         sessions.sort(key=lambda x: x.updated_at, reverse=True)
         return SessionListResponse(sessions=sessions)
     except Exception as e:
@@ -119,7 +133,9 @@ async def list_sessions(current_user: User = Depends(get_current_user)):
 async def delete_session(session_id: str, current_user: User = Depends(get_current_user)):
     """删除当前用户的指定会话"""
     try:
-        deleted = storage.delete_session(current_user.username, session_id)
+        deleted = await anyio.to_thread.run_sync(
+            storage.delete_session, current_user.username, session_id
+        )
         if not deleted:
             raise HTTPException(status_code=404, detail="会话不存在")
         return SessionDeleteResponse(session_id=session_id, message="成功删除会话")
@@ -133,10 +149,15 @@ async def delete_session(session_id: str, current_user: User = Depends(get_curre
 async def chat_endpoint(request: ChatRequest, current_user: User = Depends(get_current_user)):
     try:
         session_id = request.session_id or "default_session"
-        resp = chat_with_agent(request.message, current_user.username, session_id)
+        # Agent 调用(含 LLM/检索)是阻塞链路,移入线程池执行
+        resp = await anyio.to_thread.run_sync(
+            chat_with_agent, request.message, current_user.username, session_id
+        )
         if isinstance(resp, dict):
             return ChatResponse(**resp)
         return ChatResponse(response=resp)
+    except HTTPException:
+        raise
     except Exception as e:
         message = str(e)
         match = re.search(r"Error code:\s*(\d{3})", message)
@@ -180,33 +201,85 @@ async def chat_stream_endpoint(request: ChatRequest, current_user: User = Depend
     )
 
 
+def _list_documents_sync() -> DocumentListResponse:
+    milvus_manager.init_collection()
+
+    results = milvus_manager.query(
+        output_fields=["filename", "file_type"],
+        limit=10000,
+    )
+
+    file_stats = {}
+    for item in results:
+        filename = item.get("filename", "")
+        file_type = item.get("file_type", "")
+        if filename not in file_stats:
+            file_stats[filename] = {
+                "filename": filename,
+                "file_type": file_type,
+                "chunk_count": 0,
+            }
+        file_stats[filename]["chunk_count"] += 1
+
+    documents = [DocumentInfo(**stats) for stats in file_stats.values()]
+    return DocumentListResponse(documents=documents)
+
+
 @router.get("/documents", response_model=DocumentListResponse)
 async def list_documents(_: User = Depends(require_admin)):
     """获取已上传的文档列表（管理员）"""
     try:
-        milvus_manager.init_collection()
-
-        results = milvus_manager.query(
-            output_fields=["filename", "file_type"],
-            limit=10000,
-        )
-
-        file_stats = {}
-        for item in results:
-            filename = item.get("filename", "")
-            file_type = item.get("file_type", "")
-            if filename not in file_stats:
-                file_stats[filename] = {
-                    "filename": filename,
-                    "file_type": file_type,
-                    "chunk_count": 0,
-                }
-            file_stats[filename]["chunk_count"] += 1
-
-        documents = [DocumentInfo(**stats) for stats in file_stats.values()]
-        return DocumentListResponse(documents=documents)
+        return await anyio.to_thread.run_sync(_list_documents_sync)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取文档列表失败: {str(e)}")
+
+
+def _upload_document_sync(filename: str, content: bytes) -> DocumentUploadResponse:
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    milvus_manager.init_collection()
+
+    delete_expr = f'filename == "{filename}"'
+    try:
+        _remove_bm25_stats_for_filename(filename)
+    except Exception:
+        pass
+    try:
+        milvus_manager.delete(delete_expr)
+    except Exception:
+        pass
+    try:
+        parent_chunk_store.delete_by_filename(filename)
+    except Exception:
+        pass
+
+    file_path = UPLOAD_DIR / filename
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    try:
+        new_docs = loader.load_document(str(file_path), filename)
+    except Exception as doc_err:
+        raise HTTPException(status_code=500, detail=f"文档处理失败: {doc_err}")
+
+    if not new_docs:
+        raise HTTPException(status_code=500, detail="文档处理失败，未能提取内容")
+
+    parent_docs = [doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) in (1, 2)]
+    leaf_docs = [doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) == 3]
+    if not leaf_docs:
+        raise HTTPException(status_code=500, detail="文档处理失败，未生成可检索叶子分块")
+
+    parent_chunk_store.upsert_documents(parent_docs)
+    milvus_writer.write_documents(leaf_docs)
+
+    return DocumentUploadResponse(
+        filename=filename,
+        chunks_processed=len(leaf_docs),
+        message=(
+            f"成功上传并处理 {filename}，叶子分块 {len(leaf_docs)} 个，"
+            f"父级分块 {len(parent_docs)} 个（存入 PostgreSQL）"
+        ),
+    )
 
 
 @router.post("/documents/upload", response_model=DocumentUploadResponse)
@@ -224,73 +297,33 @@ async def upload_document(file: UploadFile = File(...), _: User = Depends(requir
         ):
             raise HTTPException(status_code=400, detail="仅支持 PDF、Word 和 Excel 文档")
 
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-        milvus_manager.init_collection()
-
-        delete_expr = f'filename == "{filename}"'
-        try:
-            _remove_bm25_stats_for_filename(filename)
-        except Exception:
-            pass
-        try:
-            milvus_manager.delete(delete_expr)
-        except Exception:
-            pass
-        try:
-            parent_chunk_store.delete_by_filename(filename)
-        except Exception:
-            pass
-
-        file_path = UPLOAD_DIR / filename
-        with open(file_path, "wb") as f:
-            content = await file.read()
-            f.write(content)
-
-        try:
-            new_docs = loader.load_document(str(file_path), filename)
-        except Exception as doc_err:
-            raise HTTPException(status_code=500, detail=f"文档处理失败: {doc_err}")
-
-        if not new_docs:
-            raise HTTPException(status_code=500, detail="文档处理失败，未能提取内容")
-
-        parent_docs = [doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) in (1, 2)]
-        leaf_docs = [doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) == 3]
-        if not leaf_docs:
-            raise HTTPException(status_code=500, detail="文档处理失败，未生成可检索叶子分块")
-
-        parent_chunk_store.upsert_documents(parent_docs)
-        milvus_writer.write_documents(leaf_docs)
-
-        return DocumentUploadResponse(
-            filename=filename,
-            chunks_processed=len(leaf_docs),
-            message=(
-                f"成功上传并处理 {filename}，叶子分块 {len(leaf_docs)} 个，"
-                f"父级分块 {len(parent_docs)} 个（存入 PostgreSQL）"
-            ),
-        )
+        content = await file.read()
+        return await anyio.to_thread.run_sync(_upload_document_sync, filename, content)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"文档上传失败: {str(e)}")
 
 
+def _delete_document_sync(filename: str) -> DocumentDeleteResponse:
+    milvus_manager.init_collection()
+
+    delete_expr = f'filename == "{filename}"'
+    _remove_bm25_stats_for_filename(filename)
+    result = milvus_manager.delete(delete_expr)
+    parent_chunk_store.delete_by_filename(filename)
+
+    return DocumentDeleteResponse(
+        filename=filename,
+        chunks_deleted=result.get("delete_count", 0) if isinstance(result, dict) else 0,
+        message=f"成功删除文档 {filename} 的向量数据（本地文件已保留）",
+    )
+
+
 @router.delete("/documents/{filename}", response_model=DocumentDeleteResponse)
 async def delete_document(filename: str, _: User = Depends(require_admin)):
     """删除文档在 Milvus 中的向量（保留本地文件，管理员）"""
     try:
-        milvus_manager.init_collection()
-
-        delete_expr = f'filename == "{filename}"'
-        _remove_bm25_stats_for_filename(filename)
-        result = milvus_manager.delete(delete_expr)
-        parent_chunk_store.delete_by_filename(filename)
-
-        return DocumentDeleteResponse(
-            filename=filename,
-            chunks_deleted=result.get("delete_count", 0) if isinstance(result, dict) else 0,
-            message=f"成功删除文档 {filename} 的向量数据（本地文件已保留）",
-        )
+        return await anyio.to_thread.run_sync(_delete_document_sync, filename)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"删除文档失败: {str(e)}")

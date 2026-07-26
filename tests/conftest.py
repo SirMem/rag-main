@@ -64,151 +64,28 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(BACKEND_DIR))
 
 # ---------------------------------------------------------------------------
-# 内存版 Milvus:类级替换 MilvusManager 的方法,支持现有代码用到的过滤表达式
+# 经 composition 容器注入 fake adapter(实现 src.core.ports 各 port)
 # ---------------------------------------------------------------------------
-import milvus_client  # noqa: E402
+from fakes import FakeCache, FakeMilvusManager  # noqa: E402
 
-MILVUS_ROWS: list[dict] = []
-_MILVUS_AUTO_ID = [0]
+import src.composition as composition  # noqa: E402
 
+FAKE_MILVUS = FakeMilvusManager()
+FAKE_CACHE = FakeCache()
+MILVUS_ROWS = FAKE_MILVUS.rows
+CACHE_STORE = FAKE_CACHE.store
 
-def _milvus_match(row: dict, expr: str) -> bool:
-    expr = (expr or "").strip()
-    if not expr:
-        return True
-    m = re.fullmatch(r'filename\s*==\s*"([^"]*)"', expr)
-    if m:
-        return row.get("filename") == m.group(1)
-    m = re.fullmatch(r"chunk_level\s*==\s*(\d+)", expr)
-    if m:
-        return int(row.get("chunk_level", 0)) == int(m.group(1))
-    m = re.fullmatch(r"chunk_id in \[(.*)\]", expr)
-    if m:
-        ids = re.findall(r'"([^"]*)"', m.group(1))
-        return row.get("chunk_id") in ids
-    raise AssertionError(f"fake milvus 不支持的过滤表达式: {expr}")
+_real_build_container = composition.build_container
 
 
-def _project(row: dict, output_fields) -> dict:
-    if not output_fields:
-        return dict(row)
-    return {field: row.get(field) for field in output_fields}
+def _test_build_container(settings=None, overrides=None):
+    merged = dict(overrides or {})
+    merged.setdefault("milvus_manager", FAKE_MILVUS)
+    merged.setdefault("cache", FAKE_CACHE)
+    return _real_build_container(settings, merged)
 
 
-def _fake_init_collection(self, dense_dim=None):
-    return None
-
-
-def _fake_insert(self, data):
-    for item in data:
-        _MILVUS_AUTO_ID[0] += 1
-        stored = dict(item)
-        stored["id"] = _MILVUS_AUTO_ID[0]
-        MILVUS_ROWS.append(stored)
-    return {"insert_count": len(data)}
-
-
-def _fake_query(self, filter_expr="", output_fields=None, limit=10000, offset=0):
-    matched = [r for r in MILVUS_ROWS if _milvus_match(r, filter_expr)]
-    return [_project(r, output_fields) for r in matched[offset : offset + limit]]
-
-
-def _fake_query_all(self, filter_expr="", output_fields=None):
-    fields = output_fields or ["filename", "file_type"]
-    return [_project(r, fields) for r in MILVUS_ROWS if _milvus_match(r, filter_expr)]
-
-
-def _fake_delete(self, filter_expr):
-    before = len(MILVUS_ROWS)
-    MILVUS_ROWS[:] = [r for r in MILVUS_ROWS if not _milvus_match(r, filter_expr)]
-    return {"delete_count": before - len(MILVUS_ROWS)}
-
-
-_RESULT_FIELDS = [
-    "text",
-    "filename",
-    "file_type",
-    "page_number",
-    "chunk_id",
-    "parent_chunk_id",
-    "root_chunk_id",
-    "chunk_level",
-    "chunk_idx",
-]
-
-
-def _score_and_rank(dense_embedding, filter_expr, top_k):
-    scored = []
-    for row in MILVUS_ROWS:
-        if not _milvus_match(row, filter_expr):
-            continue
-        row_vec = row.get("dense_embedding") or []
-        score = sum(a * b for a, b in zip(dense_embedding, row_vec))
-        scored.append((score, row))
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    results = []
-    for score, row in scored[:top_k]:
-        formatted = {"id": row.get("id"), "score": float(score)}
-        for field in _RESULT_FIELDS:
-            formatted[field] = row.get(field, "" if field not in ("page_number", "chunk_level", "chunk_idx") else 0)
-        results.append(formatted)
-    return results
-
-
-def _fake_hybrid_retrieve(self, dense_embedding, sparse_embedding, top_k=5, rrf_k=60, filter_expr=""):
-    return _score_and_rank(dense_embedding, filter_expr, top_k)
-
-
-def _fake_dense_retrieve(self, dense_embedding, top_k=5, filter_expr=""):
-    return _score_and_rank(dense_embedding, filter_expr, top_k)
-
-
-def _fake_has_collection(self):
-    return True
-
-
-milvus_client.MilvusManager.init_collection = _fake_init_collection
-milvus_client.MilvusManager.insert = _fake_insert
-milvus_client.MilvusManager.query = _fake_query
-milvus_client.MilvusManager.query_all = _fake_query_all
-milvus_client.MilvusManager.delete = _fake_delete
-milvus_client.MilvusManager.hybrid_retrieve = _fake_hybrid_retrieve
-milvus_client.MilvusManager.dense_retrieve = _fake_dense_retrieve
-milvus_client.MilvusManager.has_collection = _fake_has_collection
-
-# ---------------------------------------------------------------------------
-# 内存版缓存:避免等待真实 Redis 连接失败,并真实覆盖缓存读写/失效路径
-# ---------------------------------------------------------------------------
-import fnmatch  # noqa: E402
-
-import cache as cache_module  # noqa: E402
-
-CACHE_STORE: dict[str, str] = {}
-
-
-def _cache_get_json(self, key):
-    value = CACHE_STORE.get(self._key(key))
-    return json.loads(value) if value else None
-
-
-def _cache_set_json(self, key, value, ttl=None):
-    CACHE_STORE[self._key(key)] = json.dumps(value, ensure_ascii=False)
-
-
-def _cache_delete(self, key):
-    CACHE_STORE.pop(self._key(key), None)
-
-
-def _cache_delete_pattern(self, pattern):
-    full = self._key(pattern)
-    for existing in [k for k in CACHE_STORE if fnmatch.fnmatch(k, full)]:
-        CACHE_STORE.pop(existing, None)
-
-
-cache_module.RedisCache.get_json = _cache_get_json
-cache_module.RedisCache.set_json = _cache_set_json
-cache_module.RedisCache.delete = _cache_delete
-cache_module.RedisCache.delete_pattern = _cache_delete_pattern
+composition.build_container = _test_build_container
 
 # ---------------------------------------------------------------------------
 # 应用与 fixtures

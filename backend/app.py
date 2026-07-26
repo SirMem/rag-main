@@ -19,7 +19,7 @@ load_dotenv()
 
 import api as api_module  # noqa: E402
 from database import init_db  # noqa: E402
-from src.composition import build_container, wire_legacy_modules  # noqa: E402
+from src import composition  # noqa: E402
 from src.core.config import get_settings  # noqa: E402
 
 
@@ -27,9 +27,9 @@ from src.core.config import get_settings  # noqa: E402
 async def lifespan(app: FastAPI):
     """Composition root:启动时统一装配配置、数据库与所有 adapter。"""
     settings = get_settings()
-    container = build_container(settings)
+    container = composition.build_container(settings)
     app.state.container = container
-    wire_legacy_modules(container)
+    composition.wire_legacy_modules(container)
     init_db()
     yield
 

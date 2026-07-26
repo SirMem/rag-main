@@ -11,6 +11,7 @@ from src.core.config import get_settings
 _milvus_manager = None
 _parent_chunk_store = None
 _embedding_service = None
+_reranker = None
 
 _stepback_model = None
 
@@ -18,13 +19,6 @@ _stepback_model = None
 def _s():
     return get_settings()
 
-
-def _get_rerank_endpoint() -> str:
-    host = get_settings().rerank_binding_host
-    if not host:
-        return ""
-    host = host.strip().rstrip("/")
-    return host if host.endswith("/v1/rerank") else f"{host}/v1/rerank"
 
 
 def _merge_to_parent_level(docs: List[dict], threshold: int = 2) -> Tuple[List[dict], int]:
@@ -95,63 +89,6 @@ def _auto_merge_documents(docs: List[dict], top_k: int) -> Tuple[List[dict], Dic
         "auto_merge_steps": int(merged_count_l3_l2 > 0) + int(merged_count_l2_l1 > 0),
     }
 
-
-def _rerank_documents(query: str, docs: List[dict], top_k: int) -> Tuple[List[dict], Dict[str, Any]]:
-    docs_with_rank = [{**doc, "rrf_rank": i} for i, doc in enumerate(docs, 1)]
-    meta: Dict[str, Any] = {
-        "rerank_enabled": bool(_s().rerank_model and _s().rerank_api_key and _s().rerank_binding_host),
-        "rerank_applied": False,
-        "rerank_model": _s().rerank_model,
-        "rerank_endpoint": _get_rerank_endpoint(),
-        "rerank_error": None,
-        "candidate_count": len(docs_with_rank),
-    }
-    if not docs_with_rank or not meta["rerank_enabled"]:
-        return docs_with_rank[:top_k], meta
-
-    payload = {
-        "model": _s().rerank_model,
-        "query": query,
-        "documents": [doc.get("text", "") for doc in docs_with_rank],
-        "top_n": min(top_k, len(docs_with_rank)),
-        "return_documents": False,
-    }
-
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {_s().rerank_api_key}",
-    }
-    try:
-        meta["rerank_applied"] = True
-        response = requests.post(
-            meta["rerank_endpoint"],
-            headers=headers,
-            json=payload,
-            timeout=15,
-        )
-        if response.status_code >= 400:
-            meta["rerank_error"] = f"HTTP {response.status_code}: {response.text}"
-            return docs_with_rank[:top_k], meta
-
-        items = response.json().get("results", [])
-        reranked = []
-        for item in items:
-            idx = item.get("index")
-            if isinstance(idx, int) and 0 <= idx < len(docs_with_rank):
-                doc = dict(docs_with_rank[idx])
-                score = item.get("relevance_score")
-                if score is not None:
-                    doc["rerank_score"] = score
-                reranked.append(doc)
-
-        if reranked:
-            return reranked[:top_k], meta
-
-        meta["rerank_error"] = "empty_rerank_results"
-        return docs_with_rank[:top_k], meta
-    except (requests.RequestException, json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
-        meta["rerank_error"] = str(e)
-        return docs_with_rank[:top_k], meta
 
 
 def _get_stepback_model():
@@ -247,7 +184,7 @@ def retrieve_documents(query: str, top_k: int = 5) -> Dict[str, Any]:
             top_k=candidate_k,
             filter_expr=filter_expr,
         )
-        reranked, rerank_meta = _rerank_documents(query=query, docs=retrieved, top_k=top_k)
+        reranked, rerank_meta = _reranker.rerank(query=query, docs=retrieved, top_k=top_k)
         merged_docs, merge_meta = _auto_merge_documents(docs=reranked, top_k=top_k)
         rerank_meta["retrieval_mode"] = "hybrid"
         rerank_meta["candidate_k"] = candidate_k
@@ -263,7 +200,7 @@ def retrieve_documents(query: str, top_k: int = 5) -> Dict[str, Any]:
                 top_k=candidate_k,
                 filter_expr=filter_expr,
             )
-            reranked, rerank_meta = _rerank_documents(query=query, docs=retrieved, top_k=top_k)
+            reranked, rerank_meta = _reranker.rerank(query=query, docs=retrieved, top_k=top_k)
             merged_docs, merge_meta = _auto_merge_documents(docs=reranked, top_k=top_k)
             rerank_meta["retrieval_mode"] = "dense_fallback"
             rerank_meta["candidate_k"] = candidate_k
@@ -274,10 +211,10 @@ def retrieve_documents(query: str, top_k: int = 5) -> Dict[str, Any]:
             return {
                 "docs": [],
                 "meta": {
-                    "rerank_enabled": bool(_s().rerank_model and _s().rerank_api_key and _s().rerank_binding_host),
+                    "rerank_enabled": _reranker.enabled,
                     "rerank_applied": False,
                     "rerank_model": _s().rerank_model,
-                    "rerank_endpoint": _get_rerank_endpoint(),
+                    "rerank_endpoint": _reranker.endpoint,
                     "rerank_error": "retrieve_failed",
                     "retrieval_mode": "failed",
                     "candidate_k": candidate_k,

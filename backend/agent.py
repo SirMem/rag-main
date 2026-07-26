@@ -1,5 +1,7 @@
 import json
 import asyncio
+
+import anyio.to_thread
 from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage, AIMessage, AIMessageChunk, SystemMessage
 from datetime import datetime
@@ -299,7 +301,8 @@ async def chat_with_agent_stream(user_text: str, user_id: str = "default_user", 
     架构：统一输出队列 + 后台任务;RAG 检索步骤经请求级 QueueEventSink
     在工具执行期间实时推送,与其他并发请求完全隔离。
     """
-    messages = storage.load(user_id, session_id)
+    # 存储读写与摘要生成是阻塞调用,移入线程池,避免阻塞事件循环
+    messages = await anyio.to_thread.run_sync(storage.load, user_id, session_id)
 
     # 统一输出队列：所有事件（content / rag_step）都汇入这里
     output_queue = asyncio.Queue()
@@ -313,7 +316,7 @@ async def chat_with_agent_stream(user_text: str, user_id: str = "default_user", 
     agent = build_agent(ctx)
 
     if len(messages) > 50:
-        summary = summarize_old_messages(model, messages[:40])
+        summary = await anyio.to_thread.run_sync(summarize_old_messages, model, messages[:40])
         messages = [
             SystemMessage(content=f"之前的对话摘要：\n{summary}")
         ] + messages[40:]
@@ -389,7 +392,9 @@ async def chat_with_agent_stream(user_text: str, user_id: str = "default_user", 
     # 发送结束信号
     yield "data: [DONE]\n\n"
 
-    # 保存对话
+    # 保存对话(阻塞调用移入线程池)
     messages.append(AIMessage(content=full_response))
     extra_message_data = [None] * (len(messages) - 1) + [{"rag_trace": rag_trace}]
-    storage.save(user_id, session_id, messages, extra_message_data=extra_message_data)
+    await anyio.to_thread.run_sync(
+        lambda: storage.save(user_id, session_id, messages, extra_message_data=extra_message_data)
+    )
