@@ -95,8 +95,16 @@ async def retry_document(
     _=Depends(require_admin),
     container=Depends(get_container),
 ):
-    """重试失败文档:回到 uploaded 并重新后台摄取（管理员）"""
+    """重试失败文档:摄取失败重新后台摄取;清理失败恢复删除（管理员）"""
     record = await anyio.to_thread.run_sync(container.knowledge_service.retry, filename)
+    if record["status"] == "deleted":
+        return DocumentUploadAccepted(
+            document_id=record["id"],
+            filename=filename,
+            version=record["version"],
+            status="deleted",
+            message=f"{filename} 清理完成，文档已删除",
+        )
     background_tasks.add_task(
         container.knowledge_service.process_document, record["id"], filename
     )

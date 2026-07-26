@@ -481,6 +481,7 @@ createApp({
                 indexing: '写入向量库',
                 active: '已就绪',
                 failed: '处理失败',
+                deleting: '删除中',
             };
             return labels[status] || status;
         },

@@ -160,12 +160,21 @@ class KnowledgeBaseService:
         return self.process_document(record["id"], filename, raise_errors=True)
 
     def retry(self, filename: str) -> dict:
-        """失败文档重试:回到 uploaded 状态;调用方随后重新调度 process_document。"""
+        """失败文档重试。
+
+        摄取失败(parsing/chunking/indexing)→ 回到 uploaded,调用方重新调度摄取;
+        清理失败(cleanup)→ 恢复删除流程,完成后返回 status="deleted"。
+        """
         record = self._registry.get_by_filename(filename)
         if not record:
             raise NotFoundError(f"文档不存在: {filename}")
         if record["status"] != DocumentStatus.FAILED.value:
             raise ConflictError(f"只有失败状态的文档可以重试(当前: {record['status']})")
+
+        if record["failed_stage"] == "cleanup":
+            self._resume_deletion(record, filename)
+            return {**record, "status": "deleted"}
+
         if not (self.upload_dir / filename).exists():
             raise ValidationError("原始文件已不存在，请重新上传")
         return self._registry.transition(record["id"], DocumentStatus.UPLOADED)
@@ -180,6 +189,10 @@ class KnowledgeBaseService:
         }
         recovered = 0
         for record in self._registry.list_documents():
+            if record["status"] == DocumentStatus.DELETING.value:
+                self._registry.fail(record["id"], "cleanup", "进程中断，删除未完成；可重试")
+                recovered += 1
+                continue
             if record["status"] not in in_flight:
                 continue
             stage = record["status"] if record["status"] != DocumentStatus.UPLOADED.value else "parsing"
@@ -187,16 +200,49 @@ class KnowledgeBaseService:
             recovered += 1
         return recovered
 
-    def delete(self, filename: str) -> int:
-        """删除文档全部版本的向量/父块数据与 documents 记录,返回删除的向量条数。"""
-        self._vector_store.init_collection()
-
+    def _purge_all_versions(self, filename: str) -> int:
+        """清理文档全部版本的三处数据(BM25 统计对称扣减 → 向量 → 父块)。"""
         rows = self._vector_store.query_all(
             filter_expr=f'filename == "{filename}"', output_fields=["text"]
         )
         self._embedder.increment_remove_documents([r.get("text") or "" for r in rows])
         result = self._vector_store.delete(f'filename == "{filename}"')
         self._parent_store.delete_by_filename(filename)
-        self._registry.delete_by_filename(filename)
-
         return result.get("delete_count", 0) if isinstance(result, dict) else 0
+
+    def _resume_deletion(self, record: dict, filename: str) -> int:
+        """(重试路径)从 failed(cleanup) 恢复删除;再失败依旧记录并抛出。"""
+        self._registry.transition(record["id"], DocumentStatus.DELETING)
+        try:
+            deleted = self._purge_all_versions(filename)
+            self._registry.delete_by_filename(filename)
+            return deleted
+        except Exception as exc:
+            self._registry.fail(record["id"], "cleanup", str(exc))
+            raise
+
+    def delete(self, filename: str) -> int:
+        """删除文档:经状态机推进(deleting → 记录移除);任何清理失败被记录且可重试。
+
+        返回删除的向量条数。摄取进行中的文档不允许删除。
+        """
+        self._vector_store.init_collection()
+
+        record = self._registry.get_by_filename(filename)
+        if record is None:
+            # 无登记记录的遗留数据:直接清理(保持宽容语义)
+            return self._purge_all_versions(filename)
+
+        deletable = {DocumentStatus.ACTIVE.value, DocumentStatus.FAILED.value}
+        if record["status"] not in deletable:
+            raise ConflictError(f"文档正在处理中,无法删除(当前: {record['status']})")
+
+        self._registry.transition(record["id"], DocumentStatus.DELETING)
+        try:
+            deleted = self._purge_all_versions(filename)
+            self._registry.delete_by_filename(filename)
+            return deleted
+        except Exception as exc:
+            # 失败进入可重试状态,原因可见;不静默吞错
+            self._registry.fail(record["id"], "cleanup", str(exc))
+            raise

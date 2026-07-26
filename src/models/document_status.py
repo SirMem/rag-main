@@ -4,7 +4,8 @@ uploaded → parsing → chunking → indexing → active
               │          │          │
               └──────────┴──────────┴──→ failed(记录阶段+原因,可重试)
 active(旧版本) → superseded → 清理完成后删除记录
-failed → uploaded(重试)
+active/failed → deleting → (三处存储清理完成后删除记录) / failed(cleanup,可重试)
+failed → uploaded(摄取重试);failed(cleanup) → deleting(删除重试)
 """
 from enum import Enum
 
@@ -19,6 +20,7 @@ class DocumentStatus(str, Enum):
     ACTIVE = "active"
     FAILED = "failed"
     SUPERSEDED = "superseded"
+    DELETING = "deleting"
 
 
 ALLOWED_TRANSITIONS: dict[DocumentStatus, set[DocumentStatus]] = {
@@ -26,9 +28,10 @@ ALLOWED_TRANSITIONS: dict[DocumentStatus, set[DocumentStatus]] = {
     DocumentStatus.PARSING: {DocumentStatus.CHUNKING, DocumentStatus.FAILED},
     DocumentStatus.CHUNKING: {DocumentStatus.INDEXING, DocumentStatus.FAILED},
     DocumentStatus.INDEXING: {DocumentStatus.ACTIVE, DocumentStatus.FAILED},
-    DocumentStatus.ACTIVE: {DocumentStatus.SUPERSEDED},
-    DocumentStatus.FAILED: {DocumentStatus.UPLOADED},
+    DocumentStatus.ACTIVE: {DocumentStatus.SUPERSEDED, DocumentStatus.DELETING},
+    DocumentStatus.FAILED: {DocumentStatus.UPLOADED, DocumentStatus.DELETING},
     DocumentStatus.SUPERSEDED: set(),
+    DocumentStatus.DELETING: {DocumentStatus.FAILED},
 }
 
 # 摄取失败可归属的阶段
