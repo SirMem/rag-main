@@ -1,4 +1,4 @@
-from typing import Literal, TypedDict, List, Optional
+from typing import Any, Literal, TypedDict, List, Optional
 import os
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
@@ -6,7 +6,6 @@ from langgraph.graph import StateGraph, END
 from pydantic import BaseModel, Field
 
 from rag_utils import retrieve_documents, step_back_expand, generate_hypothetical_document
-from tools import emit_rag_step
 
 load_dotenv()
 
@@ -86,6 +85,14 @@ class RAGState(TypedDict):
     step_back_answer: Optional[str]
     hypothetical_doc: Optional[str]
     rag_trace: Optional[dict]
+    ctx: Any  # 请求级执行上下文(ChatExecution),用于事件推送
+
+
+def emit_rag_step(state: "RAGState", icon: str, label: str, detail: str = "") -> None:
+    """通过所属请求的执行上下文推送检索步骤;无上下文时静默丢弃。"""
+    ctx = state.get("ctx")
+    if ctx is not None:
+        ctx.emit_step(icon, label, detail)
 
 
 def _format_docs(docs: List[dict]) -> str:
@@ -102,12 +109,12 @@ def _format_docs(docs: List[dict]) -> str:
 
 def retrieve_initial(state: RAGState) -> RAGState:
     query = state["question"]
-    emit_rag_step("🔍", "正在检索知识库...", f"查询: {query[:50]}")
+    emit_rag_step(state, "🔍", "正在检索知识库...", f"查询: {query[:50]}")
     retrieved = retrieve_documents(query, top_k=5)
     results = retrieved.get("docs", [])
     retrieve_meta = retrieved.get("meta", {})
     context = _format_docs(results)
-    emit_rag_step(
+    emit_rag_step(state, 
         "🧱",
         "三级分块检索",
         (
@@ -115,7 +122,7 @@ def retrieve_initial(state: RAGState) -> RAGState:
             f"候选 {retrieve_meta.get('candidate_k', 0)}"
         ),
     )
-    emit_rag_step(
+    emit_rag_step(state, 
         "🧩",
         "Auto-merging 合并",
         (
@@ -124,7 +131,7 @@ def retrieve_initial(state: RAGState) -> RAGState:
             f"替换片段: {retrieve_meta.get('auto_merge_replaced_chunks', 0)}"
         ),
     )
-    emit_rag_step("✅", f"检索完成，找到 {len(results)} 个片段", f"模式: {retrieve_meta.get('retrieval_mode', 'hybrid')}")
+    emit_rag_step(state, "✅", f"检索完成，找到 {len(results)} 个片段", f"模式: {retrieve_meta.get('retrieval_mode', 'hybrid')}")
     rag_trace = {
         "tool_used": True,
         "tool_name": "search_knowledge_base",
@@ -157,7 +164,7 @@ def retrieve_initial(state: RAGState) -> RAGState:
 
 def grade_documents_node(state: RAGState) -> RAGState:
     grader = _get_grader_model()
-    emit_rag_step("📊", "正在评估文档相关性...")
+    emit_rag_step(state, "📊", "正在评估文档相关性...")
     if not grader:
         grade_update = {
             "grade_score": "unknown",
@@ -176,9 +183,9 @@ def grade_documents_node(state: RAGState) -> RAGState:
     score = (response.binary_score or "").strip().lower()
     route = "generate_answer" if score == "yes" else "rewrite_question"
     if route == "generate_answer":
-        emit_rag_step("✅", "文档相关性评估通过", f"评分: {score}")
+        emit_rag_step(state, "✅", "文档相关性评估通过", f"评分: {score}")
     else:
-        emit_rag_step("⚠️", "文档相关性不足，将重写查询", f"评分: {score}")
+        emit_rag_step(state, "⚠️", "文档相关性不足，将重写查询", f"评分: {score}")
     grade_update = {
         "grade_score": score,
         "grade_route": route,
@@ -191,7 +198,7 @@ def grade_documents_node(state: RAGState) -> RAGState:
 
 def rewrite_question_node(state: RAGState) -> RAGState:
     question = state["question"]
-    emit_rag_step("✏️", "正在重写查询...")
+    emit_rag_step(state, "✏️", "正在重写查询...")
     router = _get_router_model()
     strategy = "step_back"
     if router:
@@ -216,14 +223,14 @@ def rewrite_question_node(state: RAGState) -> RAGState:
     hypothetical_doc = ""
 
     if strategy in ("step_back", "complex"):
-        emit_rag_step("🧠", f"使用策略: {strategy}", "生成退步问题")
+        emit_rag_step(state, "🧠", f"使用策略: {strategy}", "生成退步问题")
         step_back = step_back_expand(question)
         step_back_question = step_back.get("step_back_question", "")
         step_back_answer = step_back.get("step_back_answer", "")
         expanded_query = step_back.get("expanded_query", question)
 
     if strategy in ("hyde", "complex"):
-        emit_rag_step("📝", "HyDE 假设性文档生成中...")
+        emit_rag_step(state, "📝", "HyDE 假设性文档生成中...")
         hypothetical_doc = generate_hypothetical_document(question)
 
     rag_trace = state.get("rag_trace", {}) or {}
@@ -244,7 +251,7 @@ def rewrite_question_node(state: RAGState) -> RAGState:
 
 def retrieve_expanded(state: RAGState) -> RAGState:
     strategy = state.get("expansion_type") or "step_back"
-    emit_rag_step("🔄", "使用扩展查询重新检索...", f"策略: {strategy}")
+    emit_rag_step(state, "🔄", "使用扩展查询重新检索...", f"策略: {strategy}")
     results: List[dict] = []
     rerank_applied_any = False
     rerank_enabled_any = False
@@ -265,7 +272,7 @@ def retrieve_expanded(state: RAGState) -> RAGState:
         retrieved_hyde = retrieve_documents(hypothetical_doc, top_k=5)
         results.extend(retrieved_hyde.get("docs", []))
         hyde_meta = retrieved_hyde.get("meta", {})
-        emit_rag_step(
+        emit_rag_step(state, 
             "🧱",
             "HyDE 三级检索",
             (
@@ -294,7 +301,7 @@ def retrieve_expanded(state: RAGState) -> RAGState:
         retrieved_stepback = retrieve_documents(expanded_query, top_k=5)
         results.extend(retrieved_stepback.get("docs", []))
         step_meta = retrieved_stepback.get("meta", {})
-        emit_rag_step(
+        emit_rag_step(state, 
             "🧱",
             "Step-back 三级检索",
             (
@@ -333,7 +340,7 @@ def retrieve_expanded(state: RAGState) -> RAGState:
         item["rrf_rank"] = idx
 
     context = _format_docs(deduped)
-    emit_rag_step("✅", f"扩展检索完成，共 {len(deduped)} 个片段")
+    emit_rag_step(state, "✅", f"扩展检索完成，共 {len(deduped)} 个片段")
     rag_trace = state.get("rag_trace", {}) or {}
     rag_trace.update({
         "expanded_query": state.get("expanded_query") or state["question"],
@@ -386,7 +393,7 @@ def build_rag_graph():
 rag_graph = build_rag_graph()
 
 
-def run_rag_graph(question: str) -> dict:
+def run_rag_graph(question: str, ctx=None) -> dict:
     return rag_graph.invoke({
         "question": question,
         "query": question,
@@ -399,4 +406,5 @@ def run_rag_graph(question: str) -> dict:
         "step_back_answer": None,
         "hypothetical_doc": None,
         "rag_trace": None,
+        "ctx": ctx,
     })

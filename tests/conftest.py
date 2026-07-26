@@ -220,7 +220,6 @@ from langchain_core.messages import AIMessage, AIMessageChunk  # noqa: E402
 
 import agent as agent_module  # noqa: E402
 import api as api_module  # noqa: E402
-import tools as tools_module  # noqa: E402
 from database import Base, engine  # noqa: E402
 from embedding import embedding_service  # noqa: E402
 
@@ -246,33 +245,40 @@ STREAM_PIECES = ["你好", "，这是", "流式回答"]
 
 
 class FakeAgent:
-    """在 Agent 边界替身:内容确定,可触发 RAG 步骤/trace/错误路径。
+    """在 Agent 边界替身:内容确定,经请求级 ChatExecution 触发步骤/trace/错误路径。
 
-    协定(测试用):消息以 `kb:` 开头 → 模拟知识库检索路径;
-    以 `err429:` 开头 → 模拟上游限流异常;以 `boom:` 开头 → 流式中途异常。
+    协定(测试用):消息含 `kb:` → 模拟知识库检索路径;含 `err429:` → 上游限流异常;
+    含 `boom:` → 流式中途异常;含 `slow` → 分块间延迟(用于并发交错)。
     """
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def _kb_effects(self, user_text: str):
+        self.ctx.emit_step("🔍", "正在检索知识库...", f"查询: {user_text[:50]}")
+        self.ctx.emit_step("✅", "检索完成，找到 1 个片段", "模式: hybrid")
+        self.ctx.rag_context = {"rag_trace": {**SAMPLE_TRACE, "query": user_text}}
 
     def invoke(self, payload, config=None):
         user_text = payload["messages"][-1].content
         if user_text.startswith("err429:"):
             raise Exception("Error code: 429 - Rate limit exceeded")
-        if user_text.startswith("kb:"):
-            tools_module._set_last_rag_context({"rag_trace": dict(SAMPLE_TRACE)})
+        if "kb:" in user_text:
+            self.ctx.rag_context = {"rag_trace": {**SAMPLE_TRACE, "query": user_text}}
             return {"messages": payload["messages"] + [AIMessage(content="基于知识库的回答")]}
         return {"messages": payload["messages"] + [AIMessage(content=f"回答: {user_text}")]}
 
     async def astream(self, payload, stream_mode=None, config=None):
         user_text = payload["messages"][-1].content
-        if user_text.startswith("kb:"):
-            tools_module.emit_rag_step("🔍", "正在检索知识库...", f"查询: {user_text[:50]}")
-            tools_module.emit_rag_step("✅", "检索完成，找到 1 个片段", "模式: hybrid")
-            tools_module._set_last_rag_context({"rag_trace": dict(SAMPLE_TRACE)})
+        delay = 0.03 if "slow" in user_text else 0
+        if "kb:" in user_text:
+            self._kb_effects(user_text)
             await asyncio.sleep(0)
         for piece in STREAM_PIECES:
             if user_text.startswith("boom:") and piece == STREAM_PIECES[1]:
                 raise RuntimeError("stream exploded")
             yield AIMessageChunk(content=piece), {}
-            await asyncio.sleep(0)
+            await asyncio.sleep(delay)
 
 
 @pytest.fixture(scope="session")
@@ -299,11 +305,8 @@ def clean_state(client, monkeypatch, tmp_path):
     embedding_service._total_docs = 0
     embedding_service._sum_token_len = 0
     embedding_service._avg_doc_len = 1.0
-    # 请求级全局残留清理(现状代码的已知问题,ticket 02 将移除这些全局变量)
-    tools_module.get_last_rag_context(clear=True)
-    tools_module.reset_tool_call_guards()
-    # Agent 替身 + 上传目录隔离
-    monkeypatch.setattr(agent_module, "agent", FakeAgent())
+    # Agent 替身(在 build_agent 边界,保留请求级 ctx 语义) + 上传目录隔离
+    monkeypatch.setattr(agent_module, "build_agent", lambda ctx: FakeAgent(ctx))
     monkeypatch.setattr(api_module, "UPLOAD_DIR", tmp_path / "documents")
     yield
 
