@@ -3,7 +3,6 @@ import requests
 from langchain_core.tools import tool
 
 from execution_context import ChatExecution
-from rag_pipeline import run_rag_graph
 from src.core.config import get_settings
 
 TOOL_LIMIT_MESSAGE = (
@@ -74,8 +73,8 @@ def get_current_weather(location: str, extensions: Optional[str] = "base") -> st
         return f"错误：解析天气数据失败 - {e}"
 
 
-def make_tools(ctx: ChatExecution) -> list:
-    """为单次请求构造工具集;知识库工具经闭包持有该请求的执行上下文。"""
+def make_tools(ctx: ChatExecution, rag_engine) -> list:
+    """为单次请求构造工具集;知识库工具经闭包持有该请求的执行上下文与 RAG 引擎。"""
 
     @tool("search_knowledge_base")
     def search_knowledge_base(query: str) -> str:
@@ -83,7 +82,7 @@ def make_tools(ctx: ChatExecution) -> list:
         if not ctx.try_consume_knowledge_call():
             return TOOL_LIMIT_MESSAGE
 
-        rag_result = run_rag_graph(query, ctx)
+        rag_result = rag_engine.run(query, ctx)
 
         docs = rag_result.get("docs", []) if isinstance(rag_result, dict) else []
         rag_trace = rag_result.get("rag_trace", {}) if isinstance(rag_result, dict) else {}

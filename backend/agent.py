@@ -14,6 +14,7 @@ from tools import make_tools
 # 迁移期:由 composition root 在启动时注入(不在 import 时创建)
 model = None
 cache = None
+rag_engine = None
 
 SYSTEM_PROMPT = (
     "You are a cute cat bot that loves to help users. "
@@ -225,7 +226,7 @@ def build_agent(ctx: ChatExecution):
     """为单次请求构建 Agent:工具经闭包持有该请求的执行上下文。"""
     return create_agent(
         model=model,
-        tools=make_tools(ctx),
+        tools=make_tools(ctx, rag_engine),
         system_prompt=SYSTEM_PROMPT,
     )
 

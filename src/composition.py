@@ -10,8 +10,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from src.core.config import Settings, get_settings
+from src.core.rag.engine import RagEngine
+from src.core.rag.expansion import QueryExpander
+from src.core.rag.merge import AutoMerger
+from src.core.rag.retriever import HybridRetriever
 from src.infrastructure.embedding import EmbeddingService
-from src.infrastructure.llm import build_chat_model
+from src.infrastructure.llm import (
+    build_chat_model,
+    build_expansion_model,
+    build_grader_model,
+    build_router_model,
+)
 from src.infrastructure.milvus import MilvusManager
 from src.infrastructure.redis_cache import RedisCache
 from src.infrastructure.rerank import HttpReranker
@@ -28,6 +37,7 @@ class Container:
     reranker: Any
     loader: Any
     chat_model: Any
+    rag_engine: Any
 
 
 def build_container(settings: Settings | None = None, overrides: dict | None = None) -> Container:
@@ -55,6 +65,18 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
     )
     chat_model = o.get("chat_model") or build_chat_model(settings)
 
+    rag_engine = o.get("rag_engine") or RagEngine(
+        retriever=HybridRetriever(
+            embedder=embedding_service,
+            vector_store=milvus_manager,
+            reranker=reranker,
+            merger=AutoMerger(parent_store=parent_chunk_store),
+        ),
+        expander=QueryExpander(lambda: build_expansion_model(settings)),
+        grader_factory=lambda: build_grader_model(settings),
+        router_factory=lambda: build_router_model(settings),
+    )
+
     return Container(
         settings=settings,
         cache=cache,
@@ -65,6 +87,7 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         reranker=reranker,
         loader=loader,
         chat_model=chat_model,
+        rag_engine=rag_engine,
     )
 
 
@@ -73,7 +96,6 @@ def wire_legacy_modules(container: Container) -> None:
     import agent
     import api
     import cache as cache_module
-    import rag_utils
 
     api.parent_chunk_store = container.parent_chunk_store
     api.milvus_manager = container.milvus_manager
@@ -82,10 +104,6 @@ def wire_legacy_modules(container: Container) -> None:
 
     agent.model = container.chat_model
     agent.cache = container.cache
+    agent.rag_engine = container.rag_engine
 
     cache_module.cache = container.cache
-
-    rag_utils._milvus_manager = container.milvus_manager
-    rag_utils._parent_chunk_store = container.parent_chunk_store
-    rag_utils._embedding_service = container.embedding_service
-    rag_utils._reranker = container.reranker
