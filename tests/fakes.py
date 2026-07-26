@@ -98,6 +98,32 @@ class FakeMilvusManager:
         return True
 
 
+class FakeParentChunkStore:
+    """ParentChunkStorePort 的内存实现。"""
+
+    def __init__(self):
+        self.chunks: dict[str, dict] = {}
+
+    def upsert_documents(self, docs):
+        count = 0
+        for doc in docs:
+            chunk_id = (doc.get("chunk_id") or "").strip()
+            if not chunk_id:
+                continue
+            self.chunks[chunk_id] = dict(doc)
+            count += 1
+        return count
+
+    def get_documents_by_ids(self, chunk_ids):
+        return [self.chunks[c] for c in chunk_ids if c in self.chunks]
+
+    def delete_by_filename(self, filename):
+        doomed = [k for k, v in self.chunks.items() if v.get("filename") == filename]
+        for k in doomed:
+            self.chunks.pop(k)
+        return len(doomed)
+
+
 class FakeCache:
     """CachePort 的内存实现。"""
 

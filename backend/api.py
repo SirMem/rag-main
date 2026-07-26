@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from agent import chat_with_agent, chat_with_agent_stream, storage
 from auth import authenticate_user, create_access_token, get_current_user, get_db, get_password_hash, require_admin, resolve_role
 from models import User
+from src.models.errors import DocumentProcessingError
 from schemas import (
     AuthResponse,
     ChatRequest,
@@ -34,11 +35,10 @@ DATA_DIR = BASE_DIR.parent / "data"
 UPLOAD_DIR = DATA_DIR / "documents"
 
 # 迁移期:由 composition root 在启动时注入(不在 import 时创建全局 adapter)
-loader = None
 parent_chunk_store = None
 milvus_manager = None
-milvus_writer = None
 embedding_service = None
+ingestion_pipeline = None
 
 router = APIRouter()
 
@@ -257,27 +257,16 @@ def _upload_document_sync(filename: str, content: bytes) -> DocumentUploadRespon
         f.write(content)
 
     try:
-        new_docs = loader.load_document(str(file_path), filename)
-    except Exception as doc_err:
-        raise HTTPException(status_code=500, detail=f"文档处理失败: {doc_err}")
-
-    if not new_docs:
-        raise HTTPException(status_code=500, detail="文档处理失败，未能提取内容")
-
-    parent_docs = [doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) in (1, 2)]
-    leaf_docs = [doc for doc in new_docs if int(doc.get("chunk_level", 0) or 0) == 3]
-    if not leaf_docs:
-        raise HTTPException(status_code=500, detail="文档处理失败，未生成可检索叶子分块")
-
-    parent_chunk_store.upsert_documents(parent_docs)
-    milvus_writer.write_documents(leaf_docs)
+        result = ingestion_pipeline.ingest_file(str(file_path), filename)
+    except DocumentProcessingError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
     return DocumentUploadResponse(
         filename=filename,
-        chunks_processed=len(leaf_docs),
+        chunks_processed=result.leaf_count,
         message=(
-            f"成功上传并处理 {filename}，叶子分块 {len(leaf_docs)} 个，"
-            f"父级分块 {len(parent_docs)} 个（存入 PostgreSQL）"
+            f"成功上传并处理 {filename}，叶子分块 {result.leaf_count} 个，"
+            f"父级分块 {result.parent_count} 个（存入 PostgreSQL）"
         ),
     )
 

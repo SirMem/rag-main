@@ -23,7 +23,7 @@ class Container:
     cache: Any
     embedding_service: Any
     milvus_manager: Any
-    milvus_writer: Any
+    ingestion_pipeline: Any
     parent_chunk_store: Any
     reranker: Any
     loader: Any
@@ -34,9 +34,10 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
     settings = settings or get_settings()
     o = overrides or {}
 
-    from document_loader import DocumentLoader
-    from milvus_writer import MilvusWriter
     from parent_chunk_store import ParentChunkStore
+
+    from src.etl.loader import DocumentLoader
+    from src.etl.pipeline import IngestionPipeline
 
     cache = o.get("cache") or RedisCache(settings)
     embedding_service = o.get("embedding_service") or EmbeddingService(
@@ -45,10 +46,13 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
     milvus_manager = o.get("milvus_manager") or MilvusManager(settings)
     parent_chunk_store = o.get("parent_chunk_store") or ParentChunkStore(cache=cache)
     reranker = o.get("reranker") or HttpReranker(settings)
-    milvus_writer = o.get("milvus_writer") or MilvusWriter(
-        embedding_service=embedding_service, milvus_manager=milvus_manager
-    )
     loader = o.get("loader") or DocumentLoader()
+    ingestion_pipeline = o.get("ingestion_pipeline") or IngestionPipeline(
+        loader=loader,
+        embedder=embedding_service,
+        vector_store=milvus_manager,
+        parent_store=parent_chunk_store,
+    )
     chat_model = o.get("chat_model") or build_chat_model(settings)
 
     return Container(
@@ -56,7 +60,7 @@ def build_container(settings: Settings | None = None, overrides: dict | None = N
         cache=cache,
         embedding_service=embedding_service,
         milvus_manager=milvus_manager,
-        milvus_writer=milvus_writer,
+        ingestion_pipeline=ingestion_pipeline,
         parent_chunk_store=parent_chunk_store,
         reranker=reranker,
         loader=loader,
@@ -71,11 +75,10 @@ def wire_legacy_modules(container: Container) -> None:
     import cache as cache_module
     import rag_utils
 
-    api.loader = container.loader
     api.parent_chunk_store = container.parent_chunk_store
     api.milvus_manager = container.milvus_manager
-    api.milvus_writer = container.milvus_writer
     api.embedding_service = container.embedding_service
+    api.ingestion_pipeline = container.ingestion_pipeline
 
     agent.model = container.chat_model
     agent.cache = container.cache
