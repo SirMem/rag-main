@@ -90,18 +90,48 @@ services:
       - "9091:9091"
     depends_on:
       - "etcd"
+
   attu:
     container_name: milvus-attu
-    image: zilliz/attu:v2.5.11  
+    image: zilliz/attu:v2.5.11
     environment:
-      - MILVUS_URL=standalone:19530  
+      - MILVUS_URL=standalone:19530
       - PORT=3000
     ports:
       - "8080:3000"
     depends_on:
       - standalone
+
+  # 业务后端:构建本地 Dockerfile;启动时自动跑 alembic/init_db。
+  # 通过容器内主机名接通同网络的其他依赖(postgres/redis/standalone)。
+  app:
+    build: .
+    container_name: supermew-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # 容器内互联,覆盖 .env 里的 localhost 指向
+      DATABASE_URL: postgresql+psycopg2://postgres:postgres@postgres:5432/langchain_app
+      REDIS_URL: redis://redis:6379/0
+      MILVUS_HOST: standalone
+      MILVUS_PORT: "19530"
+      HOST: 0.0.0.0
+      PORT: "8000"
+    ports:
+      - "8000:8000"
+    volumes:
+      # BM25 统计 + 上传文档持久化
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      standalone:
+        condition: service_started
     networks:
-      - default  
+      - default
 
 networks:
   default:
