@@ -53,17 +53,16 @@ class IngestionPipeline:
         )
 
     def write_leaf_documents(self, documents: list[dict]) -> None:
-        """叶子块批量向量化写入(密集+稀疏),并同步 BM25 语料统计。"""
+        """叶子块批量向量化写入(密集+稀疏),并同步 BM25 语料统计。
+
+        统计在每批成功入库后才递增,保证统计始终与向量库实际内容一致:
+        若中途某批失败,统计只包含已成功写入的批次,重试时 _cleanup_version_data
+        按库内可查到的行对称扣减,即可精确归零,避免统计被重复累计(双计漂移)。
+        """
         if not documents:
             return
 
         self._vector_store.init_collection()
-
-        all_texts = [doc["text"] for doc in documents]
-        if self._sparse_strategy is not None:
-            self._sparse_strategy.on_documents_added(all_texts)
-        else:
-            self._embedder.increment_add_documents(all_texts)
 
         total = len(documents)
         for i in range(0, total, self._write_batch_size):
@@ -94,3 +93,9 @@ class IngestionPipeline:
                 for doc, dense_emb, sparse_emb in zip(batch, dense_embeddings, sparse_embeddings)
             ]
             self._vector_store.insert(insert_data)
+
+            # 入库成功后,再递增 BM25 语料统计(与 _cleanup_version_data 的对称扣减配合,保证幂等)。
+            if self._sparse_strategy is not None:
+                self._sparse_strategy.on_documents_added(texts)
+            else:
+                self._embedder.increment_add_documents(texts)

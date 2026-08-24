@@ -4,6 +4,7 @@ from fastapi.security import OAuth2PasswordBearer
 
 from src.models.domain import UserRecord
 
+
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 

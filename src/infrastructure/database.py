@@ -46,3 +46,15 @@ def init_db() -> None:
     # 先跑迁移(迁移管理的表),再 create_all 兜底遗留表(已存在的表会跳过)
     _run_migrations(engine)
     Base.metadata.create_all(bind=engine)
+
+
+"""
+
+通过Path读取文件路径
+def函数懒导入
+创建引擎
+from src.infrastructure import orm 干什么的
+SessionLocal.configure绑定引擎?
+with engine.connect() as connection: 才可以发生交互吗
+from alembic import command是干什么的
+"""

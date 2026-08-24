@@ -168,6 +168,7 @@ def build_rag_graph(retriever, expander, grader_provider, router_provider):
 
     def retrieve_expanded(state: RAGState) -> dict:
         strategy = state.get("expansion_type") or "step_back"
+        top_k = 5  # 与下方两条检索调用一致;合并去重后按此截断
         _emit(state, "🔄", "使用扩展查询重新检索...", f"策略: {strategy}")
         results: List[dict] = []
         labeled_metas = []
@@ -214,6 +215,10 @@ def build_rag_graph(retriever, expander, grader_provider, router_provider):
                 continue
             seen.add(key)
             deduped.append(item)
+
+        # complex 策略下 hyde + step_back 各召回 top_k,合并后需截断回 top_k,
+        # 避免超出上下文预算(此前最多会带 2*top_k 条进 context)。
+        deduped = deduped[:top_k]
 
         # 扩展阶段可能合并了多路召回（如 hyde + step_back），
         # 这里统一重排展示名次，避免出现 1,2,3,4,5,4,5 这类重复名次。

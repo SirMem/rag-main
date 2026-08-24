@@ -23,6 +23,10 @@ from src.api.router import router  # noqa: E402
 from src.core.config import get_settings  # noqa: E402
 from src.infrastructure.database import init_db  # noqa: E402
 
+"""后端的生命周期?
+@asynccontextmanager是干什么的，相当于启动进行吗
+
+"""
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -48,6 +52,7 @@ def create_app() -> FastAPI:
     )
 
     # No-cache middleware for development
+    """这是干什么的"""
     @app.middleware("http")
     async def _no_cache(request, call_next):
         response = await call_next(request)
@@ -70,6 +75,7 @@ def create_app() -> FastAPI:
 
 app = create_app()
 
+"""uvicorn.run是干什么的"""
 if __name__ == "__main__":
     import uvicorn
 

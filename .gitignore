@@ -8,10 +8,17 @@ wheels/
 
 # Virtual environments
 .venv
-.env    
+.env
 
 #docker files
 volumes/
+
+# IDE / editor
+.idea/
+.vscode/
+
+# Test cache
+.pytest_cache/
 
 # OS files
 .DS_Store

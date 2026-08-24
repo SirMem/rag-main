@@ -46,6 +46,9 @@ class ChatService:
         self._rag_engine = rag_engine
         self._conversations = conversations
 
+        """
+        怎么构建的RAG engine"""
+
     def _build_agent(self, ctx: ChatExecution):
         """为单次请求构建 Agent:工具经闭包持有该请求的执行上下文。"""
         return create_agent(
@@ -112,6 +115,11 @@ class ChatService:
     async def chat_stream(self, user_text: str, user_id: str, session_id: str):
         """流式问答:统一输出队列 + 后台任务;RAG 步骤经请求级 QueueEventSink
         在工具执行期间实时推送,与其他并发请求完全隔离。"""
+        """anyio的作用是多线程吗
+        asyncio
+        event_sink=QueueEventSink(output_queue, loop),
+        _agent_worker的思路又是什么
+        """
         messages = await anyio.to_thread.run_sync(self._conversations.load_context, user_id, session_id)
 
         output_queue = asyncio.Queue()

@@ -32,6 +32,7 @@ async def chat_endpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+"""Depend是干什么的"""
 @router.post("/chat/stream")
 async def chat_stream_endpoint(
     request: ChatRequest,
@@ -60,3 +61,5 @@ async def chat_stream_endpoint(
             "X-Accel-Buffering": "no",
         },
     )
+
+"""StreamingResponse是干什么的"""

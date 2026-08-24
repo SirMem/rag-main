@@ -34,6 +34,12 @@ async def upload_document(
     _=Depends(require_admin),
     container=Depends(get_container),
 ):
+    """
+    background_tasks
+    UplaodFile
+    Depend
+    anyio
+    """
     """上传文档:立即返回 202,摄取在后台按状态机推进（管理员）"""
     try:
         filename = file.filename or ""
